@@ -301,7 +301,7 @@ def resolve_schema_path_with_fallbacks(
 
     raise FileNotFoundError(
         f"Schema path does not exist: '{schema_path}'. "
-        f"Run Stage 4 first (`python3 run_stage_4_synthesis.py`) to generate "
+        f"Run Stage 4 first (`python3 stages/run_stage_4_synthesis.py`) to generate "
         f"'outputs/04_synthesis/schemas/master_ontology.py', or set `STAGE5_SCHEMA_PATH` "
         f"in `model_config.py` (or pass `--schema-path <path>`) to an existing .py schema file or directory."
     )

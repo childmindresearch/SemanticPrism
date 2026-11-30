@@ -20,13 +20,14 @@ are configured as global variables at the top of this file.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import traceback
 from pathlib import Path
 from typing import Optional, Union
 
 # Ensure repo root and sibling PrismRunner are importable
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 _SIBLING_PRISMRUNNER = REPO_ROOT.parent / "PrismRunner"
@@ -100,6 +101,8 @@ MICRO_CLUSTER_RATIO: float = 0.01                       # Clusters smaller than 
 
 
 def main() -> None:
+    if Path.cwd().resolve() == Path(__file__).resolve().parent:
+        os.chdir(REPO_ROOT)
     parser = argparse.ArgumentParser(description="SemanticPrism Stage 1: Theme & Triple Extraction")
     parser.add_argument("--dry-run", action="store_true", help="Run pipeline in dry-run mode (mock LLM calls)")
     parser.add_argument(

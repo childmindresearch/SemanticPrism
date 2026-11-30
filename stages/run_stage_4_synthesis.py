@@ -30,7 +30,7 @@ from typing import Any, Dict, Union
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # Ensure repository root (and sibling PrismRunner checkout if present) is importable
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 _SIBLING_PRISMRUNNER = REPO_ROOT.parent / "PrismRunner"
@@ -158,6 +158,8 @@ def load_json(filepath: str | Path, required: bool = True) -> Any:
 
 def main() -> None:
     global DRY_RUN, RESUME_EXISTING_SCHEMAS, MODEL_NAME, DEVICE, BATCH_SIZE
+    if Path.cwd().resolve() == Path(__file__).resolve().parent:
+        os.chdir(REPO_ROOT)
     parser = argparse.ArgumentParser(
         description="SemanticPrism Stage 4: Ontological Schema Synthesis Pipeline (Powered by PrismRunner)"
     )

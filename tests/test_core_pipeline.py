@@ -13,8 +13,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run_pipeline import generate_ontology_build_summary, generate_pipeline_summary
-from src.mapping.aggregator import DataAggregator, build_consolidated_wide_table
+from run_pipeline import REPO_ROOT, STAGES, generate_ontology_build_summary, generate_pipeline_summary
+from stages import run_stage_5_mapping as s5_cli
+from src.mapping import (
+    STAGE5_USER_PROMPT_TEMPLATE,
+    DataAggregator,
+    ResumeTracker,
+    SemanticPrismStage5Pipeline,
+    TriageResult,
+    build_consolidated_wide_table,
+    chunk_text,
+    resolve_stage5_batch_size,
+)
 from src.synthesis.sanitizers import (
     clean_python_code,
     deduplicate_consolidated_classes,
@@ -152,6 +162,223 @@ class TestPipelineSummaries(unittest.TestCase):
 
             self.assertNotIn("Stage 5: Tabular Projection", ont_txt)
             self.assertIn("Stage 5: Tabular Projection", full_txt)
+
+    def test_stage_entrypoints_live_in_stages_directory(self) -> None:
+        self.assertEqual(len(STAGES), 5)
+        for stage_num, rel_script, _, _ in STAGES:
+            self.assertTrue(rel_script.startswith("stages/run_stage_"), rel_script)
+            self.assertTrue((REPO_ROOT / rel_script).is_file(), f"Missing Stage {stage_num}: {rel_script}")
+        root_stage_files = list(REPO_ROOT.glob("run_stage_*.py"))
+        self.assertEqual(root_stage_files, [])
+
+
+class TestStage5ThroughputOptimizations(unittest.TestCase):
+    def test_default_3000_word_chunking_and_unclamped_context_budget(self) -> None:
+        self.assertEqual(s5_cli.CHUNK_SIZE_WORDS, 3000)
+
+        # A 2,800-word note should remain a single whole chunk; a 9,000-word (~20-page) note should be 4 or fewer chunks
+        short_doc = " ".join(["clinical_word."] * 2800)
+        long_doc = " ".join(["clinical_word."] * 9000)
+        self.assertEqual(len(chunk_text(short_doc)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = SemanticPrismStage5Pipeline(
+                outputs_dir=tmp,
+                print_checkpoints=False,
+            )
+            self.assertEqual(pipe.chunk_size_words, 3000)
+            # Even before `init_engine()` runs (when PrismPipeline.context_window == 4096),
+            # `_safe_chunk_document` must NOT clamp 2,800 words into multiple tiny chunks.
+            self.assertEqual(len(pipe._safe_chunk_document(short_doc)), 1)
+            long_chunks = pipe._safe_chunk_document(long_doc)
+            self.assertEqual(len(long_chunks), 3)
+            pipe.tracker.close()
+
+    def test_no_duplicate_schema_block_in_user_prompt_template(self) -> None:
+        self.assertNotIn("{schema_block}", STAGE5_USER_PROMPT_TEMPLATE)
+        try:
+            from prismrunner.prompt import PromptTemplate
+        except ImportError:
+            return
+
+        tmpl = PromptTemplate.load(source=STAGE5_USER_PROMPT_TEMPLATE, default_task="extract")
+        rendered = PromptTemplate.render(
+            template=tmpl,
+            text="Patient creatinine 1.8 mg/dL.",
+            schema_block="DUPLICATE_SCHEMA_BLOAT_THAT_MUST_NOT_APPEAR",
+            instruction="Extract sparse JSON.",
+        )
+        self.assertNotIn("DUPLICATE_SCHEMA_BLOAT_THAT_MUST_NOT_APPEAR", rendered)
+        self.assertNotIn("Named entities, organizations", rendered)
+        self.assertIn("Patient creatinine 1.8 mg/dL.", rendered)
+
+    def test_gqa_batch_size_calculation_bypasses_singleton_clamp(self) -> None:
+        from unittest.mock import patch
+
+        class DummyConfig:
+            num_hidden_layers = 64
+            num_attention_heads = 40
+            num_key_value_heads = 8
+            hidden_size = 5120
+            head_dim = 128
+            vocab_size = 152064
+
+        class DummyModel:
+            config = DummyConfig()
+
+        items = [{"id": f"c_{i}", "text": "word " * 2500} for i in range(40)]
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            b_cpu = resolve_stage5_batch_size("auto", DummyModel(), "cpu", items, 2000, 1280)
+            self.assertGreaterEqual(b_cpu, 1)
+            return
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(40 * 1024**3, 95 * 1024**3)),
+            patch("torch.cuda.memory_allocated", return_value=54 * 1024**3),
+            patch("torch.cuda.memory_reserved", return_value=55 * 1024**3),
+        ):
+            b_size = resolve_stage5_batch_size(
+                requested_batch_size="auto",
+                model=DummyModel(),
+                device="cuda",
+                items=items,
+                sys_prompt_tokens=2000,
+                max_new_tokens=1280,
+            )
+        self.assertGreaterEqual(b_size, 8)
+        self.assertLessEqual(b_size, 24)
+
+    def test_static_bundles_prevent_queue_shattering_across_17_schemas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schema_file = root / "master_ontology.py"
+            schema_defs = [
+                "from typing import Optional\nfrom pydantic import BaseModel\n"
+            ]
+            for idx in range(17):
+                schema_defs.append(
+                    f"class DomainSchema{idx:02d}(BaseModel):\n"
+                    f"    '''Domain schema {idx}.'''\n"
+                    f"    score_{idx}: Optional[int] = None\n"
+                    f"    note_{idx}: Optional[str] = None\n"
+                )
+            schema_file.write_text("\n".join(schema_defs), encoding="utf-8")
+
+            pipe = SemanticPrismStage5Pipeline(
+                schema_path=schema_file,
+                outputs_dir=root / "outputs",
+                chunk_size_words=3000,
+                max_schemas_per_envelope=6,
+                enable_triage=True,
+                triage_threshold=6,
+                print_checkpoints=False,
+            )
+            # Pretend engine is already loaded so no HuggingFace weights are fetched
+            pipe.prism.engine = object()  # type: ignore[assignment]
+            pipe.prism.context_window = 32768
+
+            # 12 distinct documents, each getting a DIFFERENT triage subset across the 17 schemas
+            docs = [{"id": f"doc_{d:02d}", "text": f"Clinical report #{d} with findings."} for d in range(12)]
+            prism_calls = []
+
+            def fake_prism_run(**kwargs):
+                schema_cls = kwargs["schema_cls"]
+                input_data = kwargs["input_data"]
+                on_chunk = kwargs.get("on_chunk_processed")
+                prism_calls.append((schema_cls.__name__, len(input_data), kwargs.get("prompt_template")))
+
+                if schema_cls is TriageResult:
+                    for i, rec in enumerate(input_data):
+                        # Every document gets a distinct 6-schema subset spanning static bundles!
+                        chosen = [
+                            f"DomainSchema{(i + offset) % 17:02d}"
+                            for offset in (0, 1, 6, 7, 12, 13)
+                        ]
+                        res = {
+                            "record_id": rec["id"],
+                            "parsed_items": [TriageResult(relevant_schemas=chosen)],
+                        }
+                        if on_chunk:
+                            on_chunk(res)
+                    return []
+
+                # Static unified bundle or single-schema call: return SPARSE JSON (omitting null keys!)
+                first_field = next(iter(schema_cls.model_fields.keys()))
+                is_envelope = schema_cls.__name__.startswith("UnifiedExtractionEnvelope")
+                for rec in input_data:
+                    if is_envelope:
+                        idx_num = int(first_field[-2:])
+                        inst = schema_cls.model_validate({first_field: {f"score_{idx_num}": 42}})
+                    else:
+                        inst = schema_cls.model_validate({first_field: 42})
+                    res = {"record_id": rec["id"], "parsed_items": [inst]}
+                    if on_chunk:
+                        on_chunk(res)
+                return []
+
+            pipe.prism.run = fake_prism_run  # type: ignore[method-assign]
+            target_schemas = pipe.resolve_target_schemas()
+            self.assertEqual(len(target_schemas), 17)
+
+            pipe.run_extraction(documents=docs, target_schemas=target_schemas, dry_run=False)
+
+            # Instead of shattered subset queues per document, total calls are bounded strictly
+            # by 1 Triage + <=3 Static Bundles + single-match schema queues (here 1 + 3 + 5 = 9 vs 12+ subsets,
+            # and on 20,000 chunks it stays <= 21 calls total instead of thousands!)
+            unified_calls = [c for c in prism_calls if c[0].startswith("UnifiedExtractionEnvelope")]
+            self.assertEqual(prism_calls[0][0], "TriageResult")
+            self.assertLessEqual(len(unified_calls), 3)
+            for _, _, tmpl in prism_calls:
+                self.assertEqual(tmpl, STAGE5_USER_PROMPT_TEMPLATE)
+
+            # Verify zero legacy `chunks/` file bloat was written while SQLite tracked all progress
+            chunk_files = list((root / "outputs/05_extraction/extracts").rglob("*chunk*.json"))
+            self.assertEqual(len(chunk_files), 0)
+            self.assertTrue((root / "outputs/05_extraction/extraction_state.db").exists())
+
+            # Re-running immediately should skip 100% of completed (doc, schema) pairs with 0 LLM calls
+            prism_calls.clear()
+            pipe.run_extraction(documents=docs, target_schemas=target_schemas, dry_run=False)
+            self.assertEqual(len(prism_calls), 0)
+            pipe.tracker.close()
+
+    def test_resume_tracker_reads_legacy_manifest_and_chunk_files(self) -> None:
+        from pydantic import BaseModel
+        from typing import Optional
+        from src.mapping.schemas import SchemaMeta
+
+        class LegacyModel(BaseModel):
+            val: Optional[int] = None
+
+        meta = SchemaMeta(
+            name="LegacyModel",
+            schema_cls=LegacyModel,
+            source_file=Path("mod.py"),
+            module_name="mod",
+            is_top_level=True,
+            is_child=False,
+            referenced_models=set(),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "extracts"
+            doc_dir = ext_dir / "legacy_doc"
+            doc_dir.mkdir(parents=True)
+            (doc_dir / ".completed.json").write_text(
+                json.dumps({"doc_id": "legacy_doc", "completed_schemas": ["mod.LegacyModel"]}),
+                encoding="utf-8",
+            )
+            (doc_dir / "legacy_doc__mod__LegacyModel.json").write_text(
+                json.dumps({"val": 7}),
+                encoding="utf-8",
+            )
+
+            tracker = ResumeTracker(ext_dir, mode="skip")
+            self.assertTrue(tracker.is_schema_completed("legacy_doc", meta))
+            tracker.close()
 
 
 if __name__ == "__main__":

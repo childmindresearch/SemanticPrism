@@ -133,7 +133,7 @@ class RefinementPipeline:
         if any(pat in _lower_llm for pat in ("bge-", "minilm", "mpnet", "sentence-transformers/", "e5-", "nomic-embed")):
             raise ValueError(
                 f"MODEL_NAME is set to '{self.model_name}', which is an encoder-only embedding model (not a generative LLM).\n"
-                f"In run_stage_2_refinement.py:\n"
+                f"In stages/run_stage_2_refinement.py:\n"
                 f"  - Set EMBEDDING_MODEL = \"{self.model_name}\"  (for Step 2 SVO clustering & Step 4 sentence vectors)\n"
                 f"  - Set MODEL_NAME      = \"Qwen/Qwen3.6-27B\" (or another generative LLM for Step 3 Taxonomic Lifting)"
             )

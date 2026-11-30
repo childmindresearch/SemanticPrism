@@ -12,19 +12,24 @@ from pydantic import BaseModel
 
 from src.mapping.schemas import SchemaMeta, extract_referenced_models
 
+STAGE5_USER_PROMPT_TEMPLATE = (
+    'Document Excerpt:\n"""\n{{ text }}\n"""\n\n'
+    "{instruction}"
+)
+
 EXTRACTION_RULES = """
 CRITICAL EXTRACTION RULES:
 1. **Verbatim Fidelity for Free-Text & Numbers**: For `str`, `int`, and `float` fields, extract mentions, phrases, and values EXACTLY as they appear in the source text without paraphrasing or inventing values.
-2. **Categorical Mapping for `Enum(...)` & Boolean (`bool`) Fields**: For fields typed as `Enum(...)` or `List[Enum(...)]`, map the text evidence to the single best-matching allowed choice(s) listed in `Enum(...)` (or `'Other'` when the text mentions a relevant concept not covered by a specific choice). For `bool` fields, set `true` or `false` when the text explicitly affirms or negates the condition/attribute, and `null` (`None`) when not mentioned.
-3. **Strict Null Rule (Zero Hallucination)**: If a specific field is NOT explicitly mentioned or supported by the text, you MUST leave it as `null` (`None`) or an empty list `[]`. NEVER guess, infer, extrapolate, or fabricate default placeholder values.
-4. **Context Grounding**: Every extracted attribute must be directly grounded in the provided document excerpt. If the excerpt contains no relevant information for the entire schema, return `null` (`None`) or empty lists `[]` for all fields.
+2. **Categorical Mapping for `Enum(...)` & Boolean (`bool`) Fields**: For fields typed as `Enum(...)` or `List[Enum(...)]`, map the text evidence to the single best-matching allowed choice(s) listed in `Enum(...)` (or `'Other'` when the text mentions a relevant concept not covered by a specific choice). For `bool` fields, set `true` or `false` ONLY when the text explicitly affirms or negates the condition/attribute.
+3. **Sparse JSON & Strict Null Rule (Zero Hallucination)**: OMIT any field or domain schema key that is NOT explicitly mentioned or supported by the text (omitted keys automatically default to `None`). NEVER guess, infer, extrapolate, or emit long lists of `"field": null` keys.
+4. **Pure JSON Object Output**: Every extracted attribute must be directly grounded in the provided document excerpt. Return ONLY a single valid JSON object `{...}` (return `{}` if no fields apply). Do NOT wrap in a list and do NOT include markdown commentary.
 """.strip()
 
 TRIAGE_RULES = """
 CRITICAL TRIAGE RULES:
 1. **Evidence-Based Selection**: Select a schema ONLY if the text excerpt contains explicit factual information, entities, or measurements that belong to that schema's domain and fields.
-2. **Conservative Filtering**: Do NOT select a schema based on vague tangential associations. If no schemas are relevant to the excerpt, return an empty list `[]`.
-3. **Exact Class Names**: Return ONLY exact schema class names from the provided candidate list in `relevant_schemas`.
+2. **Conservative Filtering**: Do NOT select a schema based on vague tangential associations. If no schemas are relevant to the excerpt, return `{"relevant_schemas": []}`.
+3. **Exact JSON Format**: Return ONLY a single valid JSON object of the form `{"relevant_schemas": ["ExactClassName1", "ExactClassName2"]}` using exact class names from the candidate list.
 """.strip()
 
 
@@ -152,7 +157,7 @@ def build_unified_extraction_prompt(
     """
     Constructs a single-pass Unified Envelope system prompt that presents all target domain
     schemas side-by-side so the LLM extracts and routes facts into the appropriate schema keys
-    in a single inference pass per chunk.
+    in a single inference pass per chunk using compact sparse JSON.
     """
     sections: List[str] = []
     for idx, (field_key, meta) in enumerate(schema_field_map.items(), start=1):
@@ -161,7 +166,7 @@ def build_unified_extraction_prompt(
         doc_line = f" — {doc}" if doc else ""
         fields_section = format_schema_field_instructions(schema_cls, indent=1)
         sections.append(
-            f"### {idx}. Envelope Key `{field_key}` (Schema `{schema_cls.__name__}`){doc_line}\n"
+            f"### {idx}. Top-Level JSON Key `{field_key}` (Schema `{schema_cls.__name__}`){doc_line}\n"
             f"{fields_section}"
         )
 
@@ -170,10 +175,12 @@ def build_unified_extraction_prompt(
 
     return (
         "You are an expert precision multi-schema data extraction agent.\n"
-        "Extract structured factual data from the document excerpt into the unified JSON object.\n"
-        f"Top-level JSON keys correspond to the domain schemas ({envelope_keys_str}).\n"
+        "Extract structured factual data from the document excerpt into a single sparse JSON object.\n"
+        f"Allowed top-level JSON keys correspond to the domain schemas ({envelope_keys_str}), "
+        "where each populated top-level key maps to an object containing ONLY its populated fields.\n"
         "- Route each fact in the text to the domain schema where it best belongs.\n"
-        "- If an entire domain schema has no supporting evidence in the text excerpt, set its top-level key to `null`.\n\n"
+        "- OMIT any top-level domain schema key that has no supporting evidence in the excerpt, "
+        "and OMIT any inner fields that are absent/unmentioned (return `{}` if nothing applies).\n\n"
         f"{all_sections_str}\n\n"
         f"{EXTRACTION_RULES}"
     )

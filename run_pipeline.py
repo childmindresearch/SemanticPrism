@@ -24,12 +24,16 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 STAGES: List[Tuple[int, str, str, bool]] = [
-    (1, "run_stage_1_extraction.py", "Stage 1: Relational Extraction (Theme Discovery & SVO Parsing)", True),
-    (2, "run_stage_2_refinement.py", "Stage 2: Hypernym Lifting (Vector Clustering & Canonicalization)", True),
-    (3, "run_stage_3_topology.py", "Stage 3: Community Partitioning (Hub Decoupling & Tiering)", False),
-    (4, "run_stage_4_synthesis.py", "Stage 4: Schema Synthesis (AST-Verified Pydantic Compilation)", True),
-    (5, "run_stage_5_mapping.py", "Stage 5: Tabular Projection (Schema-Guided Extraction & Export)", True),
+    (1, "stages/run_stage_1_extraction.py", "Stage 1: Relational Extraction (Theme Discovery & SVO Parsing)", True),
+    (2, "stages/run_stage_2_refinement.py", "Stage 2: Hypernym Lifting (Vector Clustering & Canonicalization)", True),
+    (3, "stages/run_stage_3_topology.py", "Stage 3: Community Partitioning (Hub Decoupling & Tiering)", False),
+    (4, "stages/run_stage_4_synthesis.py", "Stage 4: Schema Synthesis (AST-Verified Pydantic Compilation)", True),
+    (5, "stages/run_stage_5_mapping.py", "Stage 5: Tabular Projection (Schema-Guided Extraction & Export)", True),
 ]
 
 
@@ -641,11 +645,12 @@ def run_stage(
     print("=" * 60, flush=True)
 
     start_time = time.time()
-    cmd = [sys.executable, "-u", script_name]
+    script_path = REPO_ROOT / script_name
+    cmd = [sys.executable, "-u", str(script_path)]
     if extra_args:
         cmd.extend(extra_args)
 
-    log_dir = Path("outputs") / "logs"
+    log_dir = REPO_ROOT / "outputs" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     stage_log_path = log_dir / f"stage_{stage_num:02d}_console.log"
 
@@ -665,6 +670,7 @@ def run_stage(
         with open(stage_log_path, "w", encoding="utf-8") as log_file:
             proc = subprocess.Popen(
                 cmd,
+                cwd=str(REPO_ROOT),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

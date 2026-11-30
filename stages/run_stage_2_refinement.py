@@ -38,7 +38,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 warnings.filterwarnings("ignore", message=r".*n_jobs value.*overridden to 1.*", category=UserWarning)
 
 # Ensure repository root (and sibling PrismRunner checkout if present) is importable
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 _SIBLING_PRISMRUNNER = REPO_ROOT.parent / "PrismRunner"
@@ -102,6 +102,8 @@ LIFT_OBJECTS: bool = True                      # Abstract entity objects into ca
 
 def main() -> None:
     global MODEL_NAME, DEVICE, BATCH_SIZE, RESUME_MODE, DRY_RUN
+    if Path.cwd().resolve() == Path(__file__).resolve().parent:
+        os.chdir(REPO_ROOT)
 
     parser = argparse.ArgumentParser(
         description="SemanticPrism Stage 2: Refinement Pipeline (Vector Clustering & Taxonomic Lifting via PrismRunner)"
@@ -182,7 +184,7 @@ def main() -> None:
             return
         print(f"CRITICAL ERROR: Required file '{triplets_path}' not found.")
         print("Stage 2 requires Stage 1 triple extraction outputs ('outputs/01_extraction/original_triplets.json').")
-        print("Please run Stage 1 first ('python3 run_stage_1_extraction.py').")
+        print("Please run Stage 1 first ('python3 stages/run_stage_1_extraction.py').")
         sys.exit(1)
 
     try:

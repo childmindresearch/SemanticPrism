@@ -1,6 +1,6 @@
 # Stage 4 Synthesis AST Sanitization & Code Cleanup Rules
 
-This document catalogs all pre-AST text normalization, Enum AST sanitization, `BaseModel` AST sanitization, and consolidated ontology deduplication rules implemented in [`src/synthesis/sanitizers.py`](../src/synthesis/sanitizers.py) (configured via [`run_stage_4_synthesis.py`](../run_stage_4_synthesis.py)).
+This document catalogs all pre-AST text normalization, Enum AST sanitization, `BaseModel` AST sanitization, and consolidated ontology deduplication rules implemented in [`src/synthesis/sanitizers.py`](../src/synthesis/sanitizers.py) (configured via [`stages/run_stage_4_synthesis.py`](../stages/run_stage_4_synthesis.py)).
 
 All AST sanitization events (stripped or collapsed Enum members and `BaseModel` fields) are logged in real time to the console (when `PRINT_CHECKPOINTS = True`) and persisted to:
 - `outputs/04_synthesis/logs/schema_sanitization.log` via `_log_sanitization_detail` in [`src/synthesis/sanitizers.py`](../src/synthesis/sanitizers.py).

@@ -23,7 +23,7 @@ keywords = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*", "configs*"]
+include = ["src*", "stages*", "configs*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

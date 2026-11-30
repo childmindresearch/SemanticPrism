@@ -1,7 +1,13 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
+
+# Ensure repository root is importable when executed from `stages/` or root
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from src.topology.tabular_exporter import TopologyTabularExporter
 
@@ -100,6 +106,8 @@ def run_resolver_only(base_dir: Path, config: dict) -> None:
 
 
 def main():
+    if Path.cwd().resolve() == Path(__file__).resolve().parent:
+        os.chdir(REPO_ROOT)
     parser = argparse.ArgumentParser(
         description="SemanticPrism Stage 3: Topology Pipeline (Core-Separation & Community Architecture)"
     )
@@ -170,7 +178,7 @@ def main():
     input_path = Path("outputs/02_refinement/refined_triplets.json")
     if not input_path.exists():
         print(f"CRITICAL ERROR: Required input file '{input_path}' not found.")
-        print("Please run Stage 2 first ('python3 run_stage_2_refinement.py' or 'python3 run_pipeline.py').")
+        print("Please run Stage 2 first ('python3 stages/run_stage_2_refinement.py' or 'python3 run_pipeline.py').")
         sys.exit(1)
         
     try:

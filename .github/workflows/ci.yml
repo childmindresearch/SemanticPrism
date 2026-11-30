@@ -24,7 +24,7 @@ jobs:
           python -m pip install pydantic>=2.6.0 PyYAML>=6.0.1 pandas>=2.0.0 pyarrow>=14.0.0 numpy>=1.26.0 ruff pytest
 
       - name: Check Python syntax & undefined names (ruff)
-        run: ruff check --select E9,F63,F7,F82 src/ configs/ tests/ run_*.py model_config.py
+        run: ruff check --select E9,F63,F7,F82 src/ stages/ configs/ tests/ run_pipeline.py model_config.py
 
       - name: Run CPU unit tests
         run: pytest -v tests/

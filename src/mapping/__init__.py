@@ -21,10 +21,12 @@ from src.mapping.pipeline import (
     load_input_documents,
     log_checkpoint,
     merge_pydantic_instances,
+    resolve_stage5_batch_size,
     sanitize_filename,
 )
 from src.mapping.prompts import (
     EXTRACTION_RULES,
+    STAGE5_USER_PROMPT_TEMPLATE,
     TRIAGE_RULES,
     build_extraction_prompt,
     build_triage_prompt,
@@ -58,6 +60,7 @@ __all__ = [
     "get_top_level_schemas",
     "get_child_schemas",
     "EXTRACTION_RULES",
+    "STAGE5_USER_PROMPT_TEMPLATE",
     "TRIAGE_RULES",
     "format_schema_field_instructions",
     "build_triage_prompt",
@@ -79,6 +82,7 @@ __all__ = [
     "ResumeTracker",
     "has_extracted_content",
     "merge_pydantic_instances",
+    "resolve_stage5_batch_size",
     "SemanticPrismStage5Pipeline",
 ]
 
