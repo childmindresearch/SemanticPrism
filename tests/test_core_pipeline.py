@@ -656,6 +656,47 @@ class TestStage3AndStage4Boundary(unittest.TestCase):
             self.assertEqual(comm0_entities["insomnia"]["boundary_degree"], 1)
             self.assertEqual(comm0_entities["anxiety"]["boundary_degree"], 0)
 
+    def test_stage4_entrypoint_reuses_stage3_resolved_targets_without_exiting(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from stages import run_stage_4_synthesis as s4_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_path = root / "02_refinement" / "refined_triplets.json"
+            topo_dir = root / "03_topology" / "03_results"
+            ref_path.parent.mkdir(parents=True)
+            topo_dir.mkdir(parents=True)
+
+            triplets = [{"subject": "anxiety", "predicate": "causes", "object": "insomnia"}]
+            ref_path.write_text(json.dumps(triplets), encoding="utf-8")
+
+            part_path = topo_dir / "topology_partitions.json"
+            part_path.write_text(
+                json.dumps({"global_hubs": ["patient"], "communities": [{"community_id": 0, "nodes": ["anxiety", "insomnia"]}]}),
+                encoding="utf-8",
+            )
+            resolved_path = topo_dir / "resolved_community_targets.json"
+            resolved_payload = {"global_hubs": ["patient"], "targets": [{"id": 0, "nodes": ["anxiety", "insomnia"], "triplets": triplets}]}
+            resolved_path.write_text(json.dumps(resolved_payload), encoding="utf-8")
+
+            fake_pipe = MagicMock()
+            with (
+                patch.object(s4_cli, "OUTPUTS_DIR", str(root)),
+                patch.object(s4_cli, "REFINED_TRIPLETS_PATH", str(ref_path)),
+                patch.object(s4_cli, "TOPOLOGY_PARTITIONS_PATH", str(part_path)),
+                patch.object(s4_cli, "RESOLVED_TARGETS_OUTPUT_DIR", str(topo_dir)),
+                patch.object(s4_cli, "DRY_RUN", False),
+                patch.object(s4_cli, "SynthesisPipeline", return_value=fake_pipe),
+                patch("sys.argv", ["run_stage_4_synthesis.py"]),
+                patch.dict("os.environ", {"SEMANTIC_PRISM_ORCHESTRATOR": "1"}),
+            ):
+                s4_cli.main()
+
+            fake_pipe.execute.assert_called_once_with(
+                comm_targets=resolved_payload,
+                refined_triplets=triplets,
+            )
+
     def test_partition_louvain_fallback_and_comparative_csv_sign_formatting(self) -> None:
         import networkx as nx
         from unittest.mock import patch

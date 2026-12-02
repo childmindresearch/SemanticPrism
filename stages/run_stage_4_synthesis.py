@@ -262,37 +262,38 @@ def main() -> None:
             print(f"   -> Reusing Stage 3 resolved targets at: {resolved_targets_path}")
             comm_targets = existing_resolved
 
-    if comm_targets is None and comm_topology:
-        from src.config import deep_merge, settings as topo_settings
-        import copy
+    if comm_targets is None:
+        if comm_topology:
+            from src.config import deep_merge, settings as topo_settings
+            import copy
 
-        merged_cfg = copy.deepcopy(topo_settings)
-        deep_merge(merged_cfg, config)
-        comm_target_file = TargetResolver.export_resolved_targets_json(
-            comm_topology,
-            "community",
-            refined_triplets,
-            merged_cfg,
-            Path(RESOLVED_TARGETS_OUTPUT_DIR),
-        )
-        comm_targets = load_json(comm_target_file)
-    elif comm_targets is None and resolved_targets_path.exists():
-        print(f"   -> Using pre-existing resolved targets at: {resolved_targets_path}")
-        comm_targets = load_json(resolved_targets_path)
-    elif DRY_RUN:
-        print(
-            f"   -> [Dry Run] Stage 3 output '{comm_file}' not yet generated; "
-            "verifying SynthesisPipeline setup in dry-run mode."
-        )
-        pipeline = SynthesisPipeline(config)
-        pipeline._unload_prism_pipeline("Stage 4 Dry Run Complete")
-        print("=== Stage 4 Synthesis (Dry Run) Completed Successfully ===")
-        return
-    else:
-        print(
-            f"CRITICAL ERROR: Cannot run Stage 4. Missing required Stage 3 community topology partition outputs ({comm_file})."
-        )
-        sys.exit(1)
+            merged_cfg = copy.deepcopy(topo_settings)
+            deep_merge(merged_cfg, config)
+            comm_target_file = TargetResolver.export_resolved_targets_json(
+                comm_topology,
+                "community",
+                refined_triplets,
+                merged_cfg,
+                Path(RESOLVED_TARGETS_OUTPUT_DIR),
+            )
+            comm_targets = load_json(comm_target_file)
+        elif resolved_targets_path.exists():
+            print(f"   -> Using pre-existing resolved targets at: {resolved_targets_path}")
+            comm_targets = load_json(resolved_targets_path)
+        elif DRY_RUN:
+            print(
+                f"   -> [Dry Run] Stage 3 output '{comm_file}' not yet generated; "
+                "verifying SynthesisPipeline setup in dry-run mode."
+            )
+            pipeline = SynthesisPipeline(config)
+            pipeline._unload_prism_pipeline("Stage 4 Dry Run Complete")
+            print("=== Stage 4 Synthesis (Dry Run) Completed Successfully ===")
+            return
+        else:
+            print(
+                f"CRITICAL ERROR: Cannot run Stage 4. Missing required Stage 3 community topology partition outputs ({comm_file})."
+            )
+            sys.exit(1)
 
     try:
         pipeline = SynthesisPipeline(config)
