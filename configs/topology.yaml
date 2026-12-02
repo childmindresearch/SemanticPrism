@@ -224,3 +224,7 @@ topology:
     #   - 85: Intermediate boundary enclosing most community concepts.
     #   - 95: Expansive boundary enclosing nearly all concepts including distant edge modifiers.
     density_hull_percentile: 75
+
+    # Standalone 3D Galaxy + Isolated Community Graph Overlay (`cluster_3d_galaxy_network_overlay.html`):
+    show_graph_edges_default: false        # Start with intra-community graph edges toggled OFF on open
+    default_edge_filter: "all"             # "all" | "backbone" | "ego"

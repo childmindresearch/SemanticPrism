@@ -130,7 +130,12 @@ def main():
     parser.add_argument(
         "--galaxy-3d",
         action="store_true",
-        help="Fast generation of interactive 3D WebGL (Three.js) galaxy cluster visualization",
+        help="Fast generation of interactive 3D WebGL (Three.js) galaxy cluster visualization (and network overlay)",
+    )
+    parser.add_argument(
+        "--galaxy-3d-overlay",
+        action="store_true",
+        help="Fast generation of standalone 3D Galaxy + Isolated Community Graph Overlay HTML (edges OFF by default)",
     )
     parser.add_argument(
         "--dir",
@@ -168,11 +173,23 @@ def main():
         print(f"✅ Dashboard generated: {out_f}")
         return
 
+    if args.galaxy_3d_overlay:
+        from src.topology.embedding import ClusterEmbeddingVisualizer
+        print("=== SemanticPrism: Generating 3D Galaxy + Isolated Community Graph Overlay ===")
+        out_ov = ClusterEmbeddingVisualizer(config=settings).generate_3d_galaxy_network_overlay(
+            base_dir=Path(args.dir)
+        )
+        print(f"✅ 3D Galaxy + Graph Overlay generated: {out_ov}")
+        return
+
     if args.galaxy_3d:
         from src.topology.embedding import ClusterEmbeddingVisualizer
         print("=== SemanticPrism: Generating 3D Galaxy Cluster & Embedding Dashboard ===")
-        out_3d = ClusterEmbeddingVisualizer(config=settings).generate_3d_galaxy_dashboard()
+        vis_engine = ClusterEmbeddingVisualizer(config=settings)
+        out_3d = vis_engine.generate_3d_galaxy_dashboard(base_dir=Path(args.dir))
         print(f"✅ 3D Galaxy Visualization generated: {out_3d}")
+        out_ov = vis_engine.generate_3d_galaxy_network_overlay(base_dir=Path(args.dir))
+        print(f"✅ 3D Galaxy + Graph Overlay generated: {out_ov}")
         return
 
     # Lazy-load heavy pipeline dependencies for full run
@@ -241,6 +258,7 @@ def main():
         v3_comm = vis_dir / "isolated_communities_only.html"
         v3_disp = vis_dir / "cluster_semantic_dispersion_map.html"
         v3_galaxy = vis_dir / "cluster_3d_galaxy_visualization.html"
+        v3_galaxy_ov = vis_dir / "cluster_3d_galaxy_network_overlay.html"
 
         print(f"\n--- Visuals Verification ({vis_dir}) ---")
         if v1.exists():
@@ -255,6 +273,8 @@ def main():
             print(f"   [OK] Stage 3.3 Centroid Dispersion Dashboard: {v3_disp}")
         if v3_galaxy.exists():
             print(f"   [OK] Stage 3.3 3D Galaxy Visualization: {v3_galaxy}")
+        if v3_galaxy_ov.exists():
+            print(f"   [OK] Stage 3.3 3D Galaxy + Graph Overlay: {v3_galaxy_ov}")
 
         # Tabular CSV Verification
         csv_sum = Path("outputs/03_topology/topology_metrics_comparative_summary.csv")

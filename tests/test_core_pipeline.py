@@ -876,6 +876,119 @@ class TestStage5HybridBatchCohortAndSchemaHash(unittest.TestCase):
             self.assertIn("- 1/2 populated (document, schema) extraction files", full_summary)
 
 
+class TestGalaxy3DGraphNetworkOverlay(unittest.TestCase):
+    def test_separate_3d_galaxy_network_overlay_excludes_cross_and_hub_edges_and_defaults_off(self) -> None:
+        import numpy as np
+        from unittest.mock import patch
+        from src.topology.galaxy_3d_overlay import Galaxy3DNetworkOverlayVisualizer
+        from src.topology.resolver import TargetResolver
+
+        vocab_list = [
+            "anxiety", "worry", "insomnia", "panic",
+            "hypertension", "tachycardia", "chest pain", "dyspnea",
+        ]
+        vocab_map = {term: idx for idx, term in enumerate(vocab_list)}
+        rng = np.random.default_rng(123)
+        raw_mat = rng.normal(size=(len(vocab_list), 16)).astype(np.float32)
+        emb_mat = raw_mat / np.linalg.norm(raw_mat, axis=1, keepdims=True)
+
+        # Agglomerated: 2 macro-communities (0: 4 nodes, 1: 4 nodes)
+        tiers_data = [
+            {
+                "community_id": 0,
+                "community_label": "Community #0",
+                "tier_counts": {"tier_1_nucleus": 2, "tier_2_mechanics": 2, "tier_3_modifiers": 0},
+                "tier_1_nucleus": [
+                    {"entity": "anxiety", "composite_score": 0.91, "prototypicality": 0.88, "centrality": 0.85, "fidelity": 0.72, "exemplar_quote": "Reported anxiety."},
+                    {"entity": "worry", "composite_score": 0.84, "prototypicality": 0.82, "centrality": 0.75, "fidelity": 0.68, "exemplar_quote": "Persistent worry."},
+                ],
+                "tier_2_mechanics": [
+                    {"entity": "insomnia", "composite_score": 0.65, "prototypicality": 0.70, "centrality": 0.55, "fidelity": 0.60, "exemplar_quote": "Severe insomnia."},
+                    {"entity": "panic", "composite_score": 0.61, "prototypicality": 0.68, "centrality": 0.50, "fidelity": 0.58, "exemplar_quote": "Acute panic."},
+                ],
+                "tier_3_modifiers": [],
+            },
+            {
+                "community_id": 1,
+                "community_label": "Community #1",
+                "tier_counts": {"tier_1_nucleus": 2, "tier_2_mechanics": 2, "tier_3_modifiers": 0},
+                "tier_1_nucleus": [
+                    {"entity": "hypertension", "composite_score": 0.89, "prototypicality": 0.86, "centrality": 0.80, "fidelity": 0.75, "exemplar_quote": "History of hypertension."},
+                    {"entity": "tachycardia", "composite_score": 0.81, "prototypicality": 0.79, "centrality": 0.72, "fidelity": 0.70, "exemplar_quote": "Sinus tachycardia."},
+                ],
+                "tier_2_mechanics": [
+                    {"entity": "chest pain", "composite_score": 0.62, "prototypicality": 0.65, "centrality": 0.52, "fidelity": 0.61, "exemplar_quote": "Exertional chest pain."},
+                    {"entity": "dyspnea", "composite_score": 0.58, "prototypicality": 0.60, "centrality": 0.48, "fidelity": 0.55, "exemplar_quote": "Mild dyspnea."},
+                ],
+                "tier_3_modifiers": [],
+            },
+        ]
+
+        # Baseline splits Community #0 into sub-communities 0 (anxiety, worry) and 2 (insomnia, panic)
+        baseline_partitions = {
+            "global_hubs": ["patient"],
+            "communities": [
+                {"community_id": 0, "nodes": ["anxiety", "worry"]},
+                {"community_id": 2, "nodes": ["insomnia", "panic"]},
+                {"community_id": 1, "nodes": ["hypertension", "tachycardia", "chest pain", "dyspnea"]},
+            ],
+        }
+
+        refined_triplets = [
+            # Intra-community in both agglom & baseline (Comm 0)
+            {"subject": "anxiety", "predicate": "causes", "object": "worry"},
+            {"subject": "anxiety", "predicate": "causes", "object": "worry"},
+            # Intra-community in agglom Comm 0, but cross-community in baseline (0 -> 2)
+            {"subject": "worry", "predicate": "triggers", "object": "insomnia"},
+            # Intra-community in both agglom & baseline (Comm 1)
+            {"subject": "hypertension", "predicate": "associated_with", "object": "tachycardia"},
+            # Cross-community edge (0 -> 1) -> MUST BE EXCLUDED
+            {"subject": "panic", "predicate": "induces", "object": "tachycardia"},
+            # Global hub edge -> MUST BE EXCLUDED
+            {"subject": "patient", "predicate": "reports", "object": "anxiety"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "03_topology"
+            ref_dir = root / "02_refinement"
+            (base_dir / "03_results").mkdir(parents=True)
+            ref_dir.mkdir(parents=True)
+
+            (base_dir / "03_results" / "community_architectural_tiers.json").write_text(
+                json.dumps(tiers_data), encoding="utf-8"
+            )
+            (base_dir / "03_results" / "topology_partitions_baseline.json").write_text(
+                json.dumps(baseline_partitions), encoding="utf-8"
+            )
+            (ref_dir / "refined_triplets.json").write_text(
+                json.dumps(refined_triplets), encoding="utf-8"
+            )
+
+            with patch.object(TargetResolver, "load_raw_concept_matrix", return_value=(emb_mat, vocab_map, vocab_list)):
+                vis = Galaxy3DNetworkOverlayVisualizer()
+                data = vis.compute_3d_galaxy_overlay_data(base_dir=base_dir, refinement_dir=ref_dir)
+                out_html = vis.generate_3d_galaxy_network_overlay(base_dir=base_dir, refinement_dir=ref_dir)
+
+            # Separate output file created; original cluster_3d_galaxy_visualization.html not touched
+            self.assertEqual(out_html.name, "cluster_3d_galaxy_network_overlay.html")
+            self.assertTrue(out_html.is_file())
+            self.assertFalse((base_dir / "visuals" / "cluster_3d_galaxy_visualization.html").exists())
+
+            # Default edge toggle is OFF
+            self.assertFalse(data["meta"]["show_graph_edges_default"])
+
+            # Agglom has exactly 3 intra-community pairs (anxiety-worry [w=2], worry-insomnia [w=1], hypertension-tachycardia [w=1])
+            self.assertEqual(len(data["agglom"]["intra_edges"]), 3)
+            # Baseline has 2 intra-community pairs (worry-insomnia crosses baseline 0 -> 2 so is excluded in baseline)
+            self.assertEqual(len(data["baseline"]["intra_edges"]), 2)
+
+            html_text = out_html.read_text(encoding="utf-8")
+            self.assertIn("btn-toggle-graph-edges", html_text)
+            self.assertIn("Graph Edges: OFF", html_text)
+            self.assertIn("THREE.LineSegments", html_text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

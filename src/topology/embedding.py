@@ -2285,6 +2285,27 @@ class ClusterEmbeddingVisualizer:
             force_recompute=force_recompute
         )
 
+    def generate_3d_galaxy_network_overlay(
+        self,
+        base_dir: Path = Path("outputs/03_topology"),
+        refinement_dir: Path = Path("outputs/02_refinement"),
+        output_path: Optional[Path] = None,
+        force_recompute: bool = False
+    ) -> Path:
+        """
+        Generates the standalone 3D WebGL Galaxy + Isolated Community Graph Overlay
+        HTML file (`cluster_3d_galaxy_network_overlay.html`) with graph edges toggled
+        OFF by default.
+        """
+        from src.topology.galaxy_3d_overlay import Galaxy3DNetworkOverlayVisualizer
+        visualizer = Galaxy3DNetworkOverlayVisualizer(config=self.config)
+        return visualizer.generate_3d_galaxy_network_overlay(
+            base_dir=base_dir,
+            refinement_dir=refinement_dir,
+            output_path=output_path,
+            force_recompute=force_recompute
+        )
+
 
 # =============================================================================
 # STANDALONE CLI ENTRYPOINT

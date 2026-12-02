@@ -452,6 +452,8 @@ class TopologyPipeline:
             emb_vis.generate_centroid_dispersion_dashboard()
             print("   ==> [Embedding] Generating Interactive 3D Galaxy Cluster Visualization...")
             emb_vis.generate_3d_galaxy_dashboard()
+            print("   ==> [Embedding] Generating Interactive 3D Galaxy + Isolated Community Graph Overlay...")
+            emb_vis.generate_3d_galaxy_network_overlay()
         except Exception as e:
             print(f"   [Warning] Centroid dispersion dashboard generation skipped: {e}")
 
