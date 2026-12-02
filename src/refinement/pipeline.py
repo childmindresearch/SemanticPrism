@@ -84,6 +84,7 @@ class RefinementPipeline:
         save_centroid_vectors: bool = False,
         context_window_cap: Union[int, str] = "auto",
         lift_max_new_tokens: int = 256,
+        max_lift_terms_per_cluster: int = 128,
         lift_subjects: bool = True,
         lift_predicates: bool = True,
         lift_objects: bool = True,
@@ -108,9 +109,11 @@ class RefinementPipeline:
         self.save_centroid_vectors = save_centroid_vectors
         self.context_window_cap = context_window_cap
         self.lift_max_new_tokens = lift_max_new_tokens
+        self.max_lift_terms_per_cluster = max_lift_terms_per_cluster
         self.lift_subjects = lift_subjects
         self.lift_predicates = lift_predicates
         self.lift_objects = lift_objects
+        self._owns_prism = prism_pipeline is None
 
         base_out = Path(outputs_dir)
         self.in_dir = Path(input_dir)
@@ -192,7 +195,7 @@ class RefinementPipeline:
                         "stage": "stage_2_refinement",
                         "configured_model": self.model_name,
                         "active_model": self.model_name,
-                        "embedding_model": self.embedding_model,
+                        "embedding_model": self.embedding_model_name,
                         "quantization_or_dtype": (
                             "4-bit NF4"
                             if self.load_in_4bit
@@ -334,6 +337,19 @@ class RefinementPipeline:
             self.embedding_model = None
         if self.manage_vram:
             clear_device_memory()
+
+    def _unload_llm_engine(self) -> None:
+        """Release the Step 3 generative LLM before Step 4 loads SentenceTransformer onto GPU."""
+        if not self.manage_vram or not self._owns_prism or self.prism is None:
+            return
+        if hasattr(self.prism, "unload") and callable(self.prism.unload):
+            self.prism.unload(clear_cache=True)
+        else:
+            dev = getattr(self.prism, "device", None)
+            self.prism.engine = None
+            self.prism.model = None
+            self.prism.tokenizer = None
+            clear_device_memory(dev)
 
     def _encode_texts(self, texts: List[str]) -> np.ndarray:
         if not texts:
@@ -507,32 +523,45 @@ class RefinementPipeline:
         loo_distances: np.ndarray,
         seed_indices: List[int],
         lambda_param: float = 0.50,
+        max_select: Optional[int] = None,
     ) -> List[int]:
         n = len(vecs)
         if n <= len(seed_indices):
             return list(range(n))
 
+        target_k = (
+            n
+            if (max_select is None or max_select <= 0)
+            else min(n, max(len(seed_indices), int(max_select)))
+        )
+
         centrality = np.clip(1.0 - loo_distances, -1.0, 1.0)
         selected: List[int] = []
-        remaining: List[int] = list(range(n))
+        is_selected = np.zeros(n, dtype=bool)
+        max_sim_to_sel = np.full(n, -np.inf, dtype=np.float64)
 
         for s_idx in seed_indices:
-            if 0 <= s_idx < n and s_idx not in selected:
+            if 0 <= s_idx < n and not is_selected[s_idx]:
                 selected.append(s_idx)
-                remaining.remove(s_idx)
+                is_selected[s_idx] = True
+                sims = np.clip(np.dot(vecs, vecs[s_idx]), -1.0, 1.0)
+                np.maximum(max_sim_to_sel, sims, out=max_sim_to_sel)
 
-        sim_matrix = np.clip(np.dot(vecs, vecs.T), -1.0, 1.0)
-        while remaining:
-            rem_arr = np.array(remaining, dtype=int)
+        while len(selected) < target_k:
+            rem_arr = np.flatnonzero(~is_selected)
+            if rem_arr.size == 0:
+                break
             if not selected:
                 best_pos = int(np.argmax(centrality[rem_arr]))
             else:
-                sel_arr = np.array(selected, dtype=int)
-                max_sim_to_sel = np.max(sim_matrix[np.ix_(rem_arr, sel_arr)], axis=1)
-                mmr_scores = lambda_param * centrality[rem_arr] - (1.0 - lambda_param) * max_sim_to_sel
+                mmr_scores = lambda_param * centrality[rem_arr] - (1.0 - lambda_param) * max_sim_to_sel[rem_arr]
                 best_pos = int(np.argmax(mmr_scores))
-            chosen = remaining.pop(best_pos)
+            chosen = int(rem_arr[best_pos])
             selected.append(chosen)
+            is_selected[chosen] = True
+            if len(selected) < target_k:
+                sims = np.clip(np.dot(vecs, vecs[chosen]), -1.0, 1.0)
+                np.maximum(max_sim_to_sel, sims, out=max_sim_to_sel)
 
         return selected
 
@@ -940,6 +969,7 @@ class RefinementPipeline:
                 loo_distances,
                 seed_indices=closest_indices,
                 lambda_param=0.50,
+                max_select=self.max_lift_terms_per_cluster,
             )
             ordered_cluster_terms = [cluster_terms[i] for i in mmr_indices]
 
@@ -1332,51 +1362,53 @@ class RefinementPipeline:
             obj_singletons = sum(1 for c in obj_clusters if len(c["members"]) == 1)
             obj_multi = len(obj_clusters) - obj_singletons
 
-            if lift_subj:
-                print(
-                    f"   -> Subjects: {len(subj_clusters)} total clusters "
-                    f"({subj_singletons} single-member resolved locally, {subj_multi} multi-member requiring lifting)"
-                )
-                subject_taxonomic_map = self._lift_component_clusters(
-                    subj_clusters,
-                    subj_embeddings_l2,
-                    subj_terms,
-                    "Subject",
-                    normalized_frequencies,
-                    dry_run=is_dry,
-                )
+            try:
+                if lift_subj:
+                    print(
+                        f"   -> Subjects: {len(subj_clusters)} total clusters "
+                        f"({subj_singletons} single-member resolved locally, {subj_multi} multi-member requiring lifting)"
+                    )
+                    subject_taxonomic_map = self._lift_component_clusters(
+                        subj_clusters,
+                        subj_embeddings_l2,
+                        subj_terms,
+                        "Subject",
+                        normalized_frequencies,
+                        dry_run=is_dry,
+                    )
 
-            if lift_pred:
-                print(
-                    f"   -> Predicates: {len(pred_clusters)} total clusters "
-                    f"({pred_singletons} single-member resolved locally, {pred_multi} multi-member requiring lifting)"
-                )
-                predicate_taxonomic_map = self._lift_component_clusters(
-                    pred_clusters,
-                    pred_embeddings_l2,
-                    pred_terms,
-                    "Predicate",
-                    normalized_frequencies,
-                    dry_run=is_dry,
-                )
+                if lift_pred:
+                    print(
+                        f"   -> Predicates: {len(pred_clusters)} total clusters "
+                        f"({pred_singletons} single-member resolved locally, {pred_multi} multi-member requiring lifting)"
+                    )
+                    predicate_taxonomic_map = self._lift_component_clusters(
+                        pred_clusters,
+                        pred_embeddings_l2,
+                        pred_terms,
+                        "Predicate",
+                        normalized_frequencies,
+                        dry_run=is_dry,
+                    )
 
-            if lift_obj:
-                print(
-                    f"   -> Objects: {len(obj_clusters)} total clusters "
-                    f"({obj_singletons} single-member resolved locally, {obj_multi} multi-member requiring lifting)"
-                )
-                object_taxonomic_map = self._lift_component_clusters(
-                    obj_clusters,
-                    obj_embeddings_l2,
-                    obj_terms,
-                    "Object",
-                    normalized_frequencies,
-                    dry_run=is_dry,
-                )
-
-            del subj_embeddings_l2, pred_embeddings_l2, obj_embeddings_l2
-            if self.manage_vram:
-                clear_device_memory()
+                if lift_obj:
+                    print(
+                        f"   -> Objects: {len(obj_clusters)} total clusters "
+                        f"({obj_singletons} single-member resolved locally, {obj_multi} multi-member requiring lifting)"
+                    )
+                    object_taxonomic_map = self._lift_component_clusters(
+                        obj_clusters,
+                        obj_embeddings_l2,
+                        obj_terms,
+                        "Object",
+                        normalized_frequencies,
+                        dry_run=is_dry,
+                    )
+            finally:
+                del subj_embeddings_l2, pred_embeddings_l2, obj_embeddings_l2
+                self._unload_llm_engine()
+                if self.manage_vram:
+                    clear_device_memory()
 
         if is_dry:
             return raw_triples

@@ -381,6 +381,88 @@ class TestStage5ThroughputOptimizations(unittest.TestCase):
             tracker.close()
 
 
+class TestStage2RefinementVRAMAndMMRCap(unittest.TestCase):
+    def test_mmr_incremental_matches_exact_prefix_and_caps_mega_clusters(self) -> None:
+        import numpy as np
+        from src.refinement import RefinementPipeline
+
+        rng = np.random.default_rng(42)
+        raw = rng.normal(size=(220, 32)).astype(np.float32)
+        vecs = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+        loo_dists = rng.uniform(0.05, 0.85, size=220).astype(np.float32)
+        seeds = [0, 5, 11]
+
+        full_order = RefinementPipeline._select_mmr_order(vecs, loo_dists, seed_indices=seeds)
+        capped_order = RefinementPipeline._select_mmr_order(
+            vecs, loo_dists, seed_indices=seeds, max_select=128
+        )
+        self.assertEqual(len(full_order), 220)
+        self.assertEqual(len(capped_order), 128)
+        self.assertEqual(capped_order, full_order[:128])
+
+    def test_stage2_caps_prompt_terms_maps_all_members_and_unloads_owned_llm(self) -> None:
+        import numpy as np
+        from unittest.mock import MagicMock
+        from src.refinement import RefinementPipeline, TaxonomicVerification
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = RefinementPipeline(
+                outputs_dir=tmp,
+                print_checkpoints=False,
+                max_lift_terms_per_cluster=128,
+            )
+            terms = [f"clinical_term_{i:03d}" for i in range(200)]
+            rng = np.random.default_rng(7)
+            raw = rng.normal(size=(200, 16)).astype(np.float32)
+            embs = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+            clusters = [{"cluster_number": 0, "centroid_term": terms[0], "members": terms}]
+
+            captured_payloads: list = []
+
+            def _fake_run(**kwargs):
+                captured_payloads.extend(kwargs["input_data"])
+                return [
+                    {
+                        "id": row["uid"],
+                        "extracted_items": [
+                            TaxonomicVerification(
+                                formal_hypernym="Depressive Symptom",
+                                excluded_opposite="Cardiovascular Procedure",
+                                confidence_score=0.92,
+                            )
+                        ],
+                    }
+                    for row in kwargs["input_data"]
+                ]
+
+            pipe.prism.context_window = 32768
+            pipe.prism.engine = MagicMock()
+            pipe.prism.run = _fake_run
+            pipe.prism.unload = MagicMock()
+
+            mapped = pipe._lift_component_clusters(
+                clusters=clusters,
+                term_embeddings_l2=embs,
+                terms_list=terms,
+                label_prefix="Object",
+                normalized_frequencies={t: 1 for t in terms},
+                dry_run=False,
+            )
+
+            # Prompt only carries <= 128 MMR-representative terms, yet all 200 members receive the hypernym
+            self.assertEqual(len(captured_payloads), 1)
+            prompt_txt = captured_payloads[0]["text"]
+            json_start = prompt_txt.index("{")
+            payload_obj = json.loads(prompt_txt[json_start:])
+            self.assertEqual(len(payload_obj["cluster_terms"]), 128)
+            self.assertEqual(len(mapped), 200)
+            self.assertTrue(all(v == "Depressive Symptom" for v in mapped.values()))
+
+            # Owned PrismPipeline unloads cleanly when _unload_llm_engine() runs at end of Step 3
+            pipe._unload_llm_engine()
+            pipe.prism.unload.assert_called_once_with(clear_cache=True)
+
+
 if __name__ == "__main__":
     unittest.main()
 

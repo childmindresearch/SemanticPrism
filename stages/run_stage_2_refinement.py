@@ -90,6 +90,7 @@ SAVE_CENTROID_VECTORS: bool = False            # Save dense centroid_vector floa
 # 3. Context, Token & SVO Taxonomic Lifting Settings
 CONTEXT_WINDOW_CAP: Union[int, str] = "auto"   # "auto" (detect from model config via PrismRunner) or integer token cap
 LIFT_MAX_NEW_TOKENS: int = 256                 # Max generated tokens per TaxonomicVerification JSON response
+MAX_LIFT_TERMS_PER_CLUSTER: int = 128          # Max MMR-diversified representative terms included per cluster prompt (all members still mapped)
 LIFT_SUBJECTS: bool = True                     # Abstract entity subjects into canonical hypernyms
 LIFT_PREDICATES: bool = True                   # Abstract relational predicates into canonical hypernyms
 LIFT_OBJECTS: bool = True                      # Abstract entity objects into canonical hypernyms
@@ -156,6 +157,7 @@ def main() -> None:
         save_centroid_vectors=SAVE_CENTROID_VECTORS,
         context_window_cap=CONTEXT_WINDOW_CAP,
         lift_max_new_tokens=LIFT_MAX_NEW_TOKENS,
+        max_lift_terms_per_cluster=MAX_LIFT_TERMS_PER_CLUSTER,
         lift_subjects=LIFT_SUBJECTS,
         lift_predicates=LIFT_PREDICATES,
         lift_objects=LIFT_OBJECTS,
