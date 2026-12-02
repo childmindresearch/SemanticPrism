@@ -307,10 +307,6 @@ def resolve_schema_path_with_fallbacks(
     )
 
 
-# Backward-compatible alias
-resolve_schema_path_With_fallbacks = resolve_schema_path_with_fallbacks
-
-
 def resolve_schema_files(
     schema_path: Union[str, Path],
     outputs_dir: Union[str, Path] = "outputs",

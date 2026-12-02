@@ -1,3 +1,4 @@
+import gc
 import json
 import math
 import csv
@@ -7,6 +8,8 @@ from collections import defaultdict, Counter
 from typing import Dict, Any, List, Tuple, Optional
 
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 class TargetResolver:
     """
@@ -347,14 +350,22 @@ class TargetResolver:
 
         missing_still = [n for n in norm_nodes if n.lower().strip() not in node_map]
         if missing_still:
+            model = None
             try:
+                import torch
                 from sentence_transformers import SentenceTransformer
+                models_dir = REPO_ROOT / "models" / "embeddings"
+                models_dir.mkdir(parents=True, exist_ok=True)
                 unique_missing = sorted(list(set(missing_still)))
                 try:
                     model = SentenceTransformer(model_name, local_files_only=True)
                 except Exception:
-                    model = SentenceTransformer(model_name)
-                new_vecs = model.encode(unique_missing, normalize_embeddings=True, show_progress_bar=False, batch_size=256)
+                    try:
+                        model = SentenceTransformer(model_name, cache_folder=str(models_dir), local_files_only=True)
+                    except Exception:
+                        model = SentenceTransformer(model_name, cache_folder=str(models_dir), local_files_only=False)
+                with torch.inference_mode():
+                    new_vecs = model.encode(unique_missing, normalize_embeddings=True, show_progress_bar=False, batch_size=256)
                 for idx, term in enumerate(unique_missing):
                     node_map[term.lower().strip()] = new_vecs[idx]
 
@@ -367,6 +378,20 @@ class TargetResolver:
                 print(f"      -> Unified concept cache saved: {concept_npy.name} ({len(all_terms)} concepts)")
             except Exception as e:
                 print(f"      -> Warning: SentenceTransformer encoding error: {e}")
+            finally:
+                if model is not None:
+                    try:
+                        model.to("cpu")
+                    except Exception:
+                        pass
+                    del model
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         TargetResolver._memory_cache[cache_key] = node_map
         return node_map
@@ -705,8 +730,27 @@ class TargetResolver:
                 model_name=model_name
             )
             topo_cfg = config.get('topology', {}) if (config and 'topology' in config) else (config or {})
-            if topo_cfg.get('center_agglomeration_embeddings', True) and concept_embeddings:
+            sem_cfg_center = topo_cfg.get('semantic_clustering', {}) if isinstance(topo_cfg, dict) else {}
+            center_embs = sem_cfg_center.get(
+                'center_agglomeration_embeddings',
+                topo_cfg.get('center_agglomeration_embeddings', True) if isinstance(topo_cfg, dict) else True,
+            )
+            if center_embs and concept_embeddings:
                 concept_embeddings, _ = TargetResolver.center_concept_embeddings(concept_embeddings)
+
+        # Prepare full triplet pool for architectural tier boundary-degree accounting
+        topo_root_cfg = config.get('topology', {}) if (config and 'topology' in config) else (config or {})
+        sem_tier_cfg = topo_root_cfg.get('semantic_clustering', {}) if isinstance(topo_root_cfg, dict) else {}
+        exclude_hubs_tier = bool(sem_tier_cfg.get('exclude_hub_triplets_from_communities', False))
+        raw_hubs_norm_tier = {str(h).lower().strip() for h in (topology.get("global_hubs", []) if topology else [])}
+        if refined_triplets and exclude_hubs_tier and raw_hubs_norm_tier:
+            tier_triplet_pool = [
+                tr for tr in refined_triplets
+                if str(tr.get("subject", "")).lower().strip() not in raw_hubs_norm_tier
+                and str(tr.get("object", "")).lower().strip() not in raw_hubs_norm_tier
+            ]
+        else:
+            tier_triplet_pool = refined_triplets or []
 
         # 3. Build target payload records with sorted & capped triplets and architectural tiers
         target_payloads = []
@@ -722,7 +766,7 @@ class TargetResolver:
             # Filter, score, and cap triplets with Coverage-Balanced Fidelity + Prototypicality Engine
             capped_triplets = TargetResolver.filter_and_cap_triplets(
                 target_nodes,
-                refined_triplets,
+                refined_triplets or [],
                 topology,
                 max_triplets_cap,
                 target_id=c_id,
@@ -732,10 +776,10 @@ class TargetResolver:
             )
 
             if tier_enabled:
-                # Compute Geometric-Topological Architectural Tiers
+                # Compute Geometric-Topological Architectural Tiers (using tier_triplet_pool so cross-community boundary_degree is preserved)
                 tiers_data = TargetResolver.compute_architectural_tiers(
                     target_nodes=target_nodes,
-                    triplets=capped_triplets,
+                    triplets=tier_triplet_pool if tier_triplet_pool else capped_triplets,
                     config=config,
                     concept_embeddings=concept_embeddings,
                     community_id=c_id,

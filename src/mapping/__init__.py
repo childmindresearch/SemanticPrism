@@ -44,7 +44,7 @@ from src.mapping.schemas import (
     load_schemas,
     load_schemas_from_file,
     resolve_schema_files,
-    resolve_schema_path_With_fallbacks,
+    resolve_schema_path_with_fallbacks,
 )
 
 __all__ = [
@@ -53,7 +53,7 @@ __all__ = [
     "TriageResult",
     "build_unified_envelope_model",
     "extract_referenced_models",
-    "resolve_schema_path_With_fallbacks",
+    "resolve_schema_path_with_fallbacks",
     "resolve_schema_files",
     "load_schemas_from_file",
     "load_schemas",

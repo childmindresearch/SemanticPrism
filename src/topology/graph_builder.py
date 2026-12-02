@@ -21,6 +21,85 @@ try:
 except ImportError:
     algorithms = None
 
+try:
+    import igraph as _ig
+    import leidenalg as _leidenalg
+except ImportError:
+    _ig = None
+    _leidenalg = None
+
+
+def _partition_undirected_graph(
+    ug_graph: nx.Graph,
+    resolution: float = 0.8,
+    weighted: bool = True,
+) -> List[List[str]]:
+    """
+    Partitions an undirected NetworkX graph into disjoint node communities honoring `resolution`:
+      1. Primary: `leidenalg.RBConfigurationVertexPartition(..., resolution_parameter=resolution, seed=42)`
+      2. Secondary: `cdlib.algorithms.leiden`
+      3. Tertiary: `nx.community.louvain_communities(..., resolution=resolution, seed=42)`
+      4. Final fallback: `nx.connected_components`
+    """
+    node_list = list(ug_graph.nodes())
+    if not node_list:
+        return []
+    if ug_graph.number_of_edges() == 0:
+        return [[n] for n in node_list]
+
+    mapping = {n: idx for idx, n in enumerate(node_list)}
+    rev_mapping = {idx: n for idx, n in enumerate(node_list)}
+    eff_res = max(0.05, float(resolution or 0.8))
+
+    if _ig is not None and _leidenalg is not None:
+        try:
+            edges_idx: List[Tuple[int, int]] = []
+            edge_weights: List[float] = []
+            for u, v, data in ug_graph.edges(data=True):
+                edges_idx.append((mapping[u], mapping[v]))
+                if weighted:
+                    edge_weights.append(max(1e-6, float(data.get("weight", 1.0))))
+            ig_g = _ig.Graph(n=len(node_list), edges=edges_idx, directed=False)
+            part = _leidenalg.find_partition(
+                ig_g,
+                _leidenalg.RBConfigurationVertexPartition,
+                weights=edge_weights if weighted else None,
+                resolution_parameter=eff_res,
+                seed=42,
+            )
+            comms = [[rev_mapping[idx] for idx in comp] for comp in part if comp]
+            if comms:
+                return comms
+        except Exception:
+            pass
+
+    if algorithms is not None:
+        try:
+            g_int = nx.relabel_nodes(ug_graph, mapping)
+            weights_param = "weight" if weighted else None
+            raw_coms = algorithms.leiden(g_int, weights=weights_param)
+            comms = [[rev_mapping[x] for x in c] for c in raw_coms.communities if c]
+            if comms:
+                return comms
+        except Exception:
+            pass
+
+    try:
+        weights_param = "weight" if weighted else None
+        louvain_comms = nx.community.louvain_communities(
+            ug_graph,
+            weight=weights_param,
+            resolution=eff_res,
+            seed=42,
+        )
+        comms = [list(c) for c in louvain_comms if c]
+        if comms:
+            return comms
+    except Exception:
+        pass
+
+    return [list(comp) for comp in nx.connected_components(ug_graph)]
+
 
 def _calc_distribution_stats(arr: List[Any]) -> Dict[str, Any]:
     """Computes summary statistics (min, max, mean, median, std_dev, skewness) for a numeric array."""
@@ -384,7 +463,6 @@ class TopologyPipeline:
     # =========================================================================
     def _stage_3_1_raw_graph_evaluation(
         self, dg: nx.DiGraph, ug: nx.Graph, refined_triplets: List[dict],
-        normalized_triplets: Optional[List[dict]] = None
     ) -> Tuple[Dict[str, Any], List[str], List[Dict[str, Any]], Dict[str, NodeMetrics]]:
         print("   ==> [Stage 3.1] Overall Graph Evaluation, Modularity & Hub Identification...")
         out_dir = Path("outputs/03_topology/01_raw_graph_evaluation")
@@ -417,16 +495,15 @@ class TopologyPipeline:
         # 6. Baseline Raw Modularity (Leiden on raw graph)
         leiden_raw_q = 0.0
         leiden_raw_comms_count = 0
-        if algorithms and len(ug.nodes()) > 0:
+        if len(ug.nodes()) > 0:
             try:
-                node_list = list(ug.nodes())
-                mapping = {n: idx for idx, n in enumerate(node_list)}
-                rev_mapping = {idx: n for idx, n in enumerate(node_list)}
-                g_int = nx.relabel_nodes(ug, mapping)
-                weights_param = "weight" if self.enable_weighted_leiden else None
-                raw_coms = algorithms.leiden(g_int, weights=weights_param)
-                leiden_raw_comms = [[rev_mapping[x] for x in c] for c in raw_coms.communities]
-                leiden_raw_q = round(float(nx.community.modularity(ug, leiden_raw_comms)), 4)
+                leiden_raw_comms = _partition_undirected_graph(
+                    ug,
+                    resolution=self.leiden_res,
+                    weighted=self.enable_weighted_leiden,
+                )
+                if len(leiden_raw_comms) >= 1 and ug.number_of_edges() > 0:
+                    leiden_raw_q = round(float(nx.community.modularity(ug, leiden_raw_comms)), 4)
                 leiden_raw_comms_count = len(leiden_raw_comms)
             except Exception:
                 pass
@@ -769,16 +846,15 @@ class TopologyPipeline:
 
         core_modularity_q = 0.0
         core_comm_count = 0
-        if algorithms and len(cluster_ug.nodes()) > 0:
+        if len(cluster_ug.nodes()) > 0:
             try:
-                node_list = list(cluster_ug.nodes())
-                mapping = {n: idx for idx, n in enumerate(node_list)}
-                rev_mapping = {idx: n for idx, n in enumerate(node_list)}
-                g_int = nx.relabel_nodes(cluster_ug, mapping)
-                weights_param = "weight" if self.enable_weighted_leiden else None
-                coms = algorithms.leiden(g_int, weights=weights_param)
-                comms_list = [[rev_mapping[x] for x in c] for c in coms.communities]
-                core_modularity_q = round(float(nx.community.modularity(cluster_ug, comms_list)), 4)
+                comms_list = _partition_undirected_graph(
+                    cluster_ug,
+                    resolution=self.leiden_res,
+                    weighted=self.enable_weighted_leiden,
+                )
+                if len(comms_list) >= 1 and cluster_ug.number_of_edges() > 0:
+                    core_modularity_q = round(float(nx.community.modularity(cluster_ug, comms_list)), 4)
                 core_comm_count = len(comms_list)
             except Exception:
                 pass
@@ -888,24 +964,14 @@ class TopologyPipeline:
         path_out_dir.mkdir(parents=True, exist_ok=True)
 
         communities = []
-        if algorithms and len(cluster_ug.nodes()) > 0:
-            try:
-                node_list = list(cluster_ug.nodes())
-                mapping = {n: idx for idx, n in enumerate(node_list)}
-                rev_mapping = {idx: n for idx, n in enumerate(node_list)}
-                g_int = nx.relabel_nodes(cluster_ug, mapping)
-                weights_param = "weight" if self.enable_weighted_leiden else None
-                coms = algorithms.leiden(g_int, weights=weights_param)
-                for i, c_nodes in enumerate(coms.communities):
-                    orig_nodes = [rev_mapping[n] for n in c_nodes]
-                    communities.append(CommunityPartition(community_id=i, nodes=orig_nodes))
-            except Exception as e:
-                print(f"[Topology Community] Error in Leiden: {e}. Falling back to connected components...")
-                for i, comp in enumerate(nx.connected_components(cluster_ug)):
-                    communities.append(CommunityPartition(community_id=i, nodes=list(comp)))
-        else:
-            for i, comp in enumerate(nx.connected_components(cluster_ug)):
-                communities.append(CommunityPartition(community_id=i, nodes=list(comp)))
+        if len(cluster_ug.nodes()) > 0:
+            partitioned_comms = _partition_undirected_graph(
+                cluster_ug,
+                resolution=self.leiden_res,
+                weighted=self.enable_weighted_leiden,
+            )
+            for i, c_nodes in enumerate(partitioned_comms):
+                communities.append(CommunityPartition(community_id=i, nodes=list(c_nodes)))
 
         # Initial Core Community Map
         comm_map = {}
@@ -1807,36 +1873,12 @@ class TopologyPipeline:
             return [HubPartition(hub_cluster_id=i, nodes=[h]) for i, h in enumerate(global_hubs)]
 
         hub_partitions = []
-        if algorithms:
-            try:
-                node_list = list(ug_hubs.nodes())
-                mapping = {n: idx for idx, n in enumerate(node_list)}
-                rev_mapping = {idx: n for idx, n in enumerate(node_list)}
-                int_ug_hubs = nx.relabel_nodes(ug_hubs, mapping)
-                weights_param = "weight" if self.enable_weighted_leiden else None
-                coms = algorithms.leiden(int_ug_hubs, weights=weights_param)
-                for i, c_nodes in enumerate(coms.communities):
-                    orig_nodes = [rev_mapping[n] for n in c_nodes]
-                    hub_partitions.append(HubPartition(hub_cluster_id=i, nodes=orig_nodes))
-            except Exception:
-                for i, comp in enumerate(nx.connected_components(ug_hubs)):
-                    hub_partitions.append(HubPartition(hub_cluster_id=i, nodes=list(comp)))
-        else:
-            for i, comp in enumerate(nx.connected_components(ug_hubs)):
-                hub_partitions.append(HubPartition(hub_cluster_id=i, nodes=list(comp)))
-                
+        hub_comms = _partition_undirected_graph(
+            ug_hubs,
+            resolution=self.leiden_res,
+            weighted=self.enable_weighted_leiden,
+        )
+        for i, c_nodes in enumerate(hub_comms):
+            hub_partitions.append(HubPartition(hub_cluster_id=i, nodes=list(c_nodes)))
+
         return hub_partitions
-
-    # =========================================================================
-    # BACKWARD-COMPATIBLE VISUALIZATION DELEGATES
-    # Delegated directly to TopologyVisualizer in src.topology.visualizer
-    # =========================================================================
-
-    def _generate_stage_3_1_overview_visuals(self, *args, **kwargs):
-        return self.visualizer.generate_stage_3_1_overview_visuals(*args, **kwargs)
-
-    def _generate_stage_3_2_reduced_core_visuals(self, *args, **kwargs):
-        return self.visualizer.generate_stage_3_2_reduced_core_visuals(*args, **kwargs)
-
-    def _generate_stage_3_3_community_visuals(self, *args, **kwargs):
-        return self.visualizer.generate_stage_3_3_community_visuals(*args, **kwargs)

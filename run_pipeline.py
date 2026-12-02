@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 STAGES: List[Tuple[int, str, str, bool]] = [
     (1, "stages/run_stage_1_extraction.py", "Stage 1: Relational Extraction (Theme Discovery & SVO Parsing)", True),
     (2, "stages/run_stage_2_refinement.py", "Stage 2: Hypernym Lifting (Vector Clustering & Canonicalization)", True),
-    (3, "stages/run_stage_3_topology.py", "Stage 3: Community Partitioning (Hub Decoupling & Tiering)", False),
+    (3, "stages/run_stage_3_topology.py", "Stage 3: Community Partitioning (Hub Decoupling & Tiering)", True),
     (4, "stages/run_stage_4_synthesis.py", "Stage 4: Schema Synthesis (AST-Verified Pydantic Compilation)", True),
     (5, "stages/run_stage_5_mapping.py", "Stage 5: Tabular Projection (Schema-Guided Extraction & Export)", True),
 ]
@@ -295,7 +295,24 @@ def generate_pipeline_summary(
     s5_docs_processed = 0
     s5_total_extractions = 0
     s5_populated_extractions = 0
-    if s5_extracts_dir.exists():
+    s5_state_db = s5_dir / "extraction_state.db"
+    loaded_from_s5_db = False
+    if s5_state_db.exists():
+        try:
+            import sqlite3 as _sqlite3
+            with _sqlite3.connect(f"file:{s5_state_db}?mode=ro", uri=True, timeout=5.0) as _conn:
+                row = _conn.execute(
+                    "SELECT COUNT(DISTINCT doc_id), COUNT(*), COALESCE(SUM(is_populated), 0) FROM completed_doc_schemas"
+                ).fetchone()
+                if row and int(row[1] or 0) > 0:
+                    s5_docs_processed = int(row[0] or 0)
+                    s5_total_extractions = int(row[1] or 0)
+                    s5_populated_extractions = int(row[2] or 0)
+                    loaded_from_s5_db = True
+        except Exception:
+            loaded_from_s5_db = False
+
+    if not loaded_from_s5_db and s5_extracts_dir.exists():
         doc_dirs = [d for d in s5_extracts_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
         s5_docs_processed = len(doc_dirs)
         extract_jsons = [
@@ -771,7 +788,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Pass --dry-run to LLM stages (Stages 1, 2, 4, and 5)",
+        help="Pass --dry-run to all stages (Stages 1-5) without loading LLMs or overwriting upstream outputs",
     )
     parser.add_argument(
         "--summary-only",

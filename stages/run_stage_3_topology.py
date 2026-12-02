@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -34,8 +35,8 @@ def run_tabular_export(base_dir: Path, top_hubs: int | None = None) -> None:
     for p in exported:
         rel_path = p.relative_to(Path.cwd()) if p.is_relative_to(Path.cwd()) else p
         size_kb = p.stat().st_size / 1024.0
-        with open(p, "r", encoding="utf-8") as f:
-            line_count = sum(1 for _ in f) - 1  # exclude header
+        with open(p, "r", newline="", encoding="utf-8") as f:
+            line_count = max(0, sum(1 for _ in csv.reader(f)) - 1)  # exclude header
         print(f"   • {rel_path} ({line_count} rows, {size_kb:.1f} KB)")
 
     print("\n=== Tabular Export Complete ===")
@@ -143,6 +144,11 @@ def main():
         default=None,
         help="Limit number of Top N Hubs exported in CSV (default: all qualified hubs)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify Stage 3 TopologyPipeline configuration and input setup without executing or overwriting outputs",
+    )
     args = parser.parse_args()
 
     if args.tabular_only:
@@ -177,18 +183,32 @@ def main():
     
     input_path = Path("outputs/02_refinement/refined_triplets.json")
     if not input_path.exists():
+        if args.dry_run:
+            _ = TopologyPipeline(config=settings)
+            print(
+                f"   -> [Dry Run] Stage 2 output '{input_path}' not yet generated; "
+                "verified TopologyPipeline configuration in dry-run mode."
+            )
+            print("=== Stage 3 Topology (Dry Run) Completed Successfully ===")
+            return
         print(f"CRITICAL ERROR: Required input file '{input_path}' not found.")
         print("Please run Stage 2 first ('python3 stages/run_stage_2_refinement.py' or 'python3 run_pipeline.py').")
         sys.exit(1)
         
     try:
-        with open(input_path, "r") as f:
+        with open(input_path, "r", encoding="utf-8") as f:
             refined_triplets = json.load(f)
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to load refined triplets: {e}")
         sys.exit(1)
-        
+
     pipeline = TopologyPipeline(config=settings)
+    if args.dry_run:
+        print(
+            f"   -> [Dry Run] Loaded {len(refined_triplets)} refined triplet(s) and verified TopologyPipeline setup."
+        )
+        print("=== Stage 3 Topology (Dry Run) Completed Successfully ===")
+        return
     
     try:
         pipeline.execute(refined_triplets)

@@ -130,18 +130,39 @@ class ThemeClusteringEngine:
             from sentence_transformers import SentenceTransformer
             models_dir = REPO_ROOT / "models" / "embeddings"
             models_dir.mkdir(parents=True, exist_ok=True)
+            target_dev = get_optimal_device(self.device)
+            # If the Stage 1 generative LLM occupies nearly all CUDA VRAM (< 3.5 GiB free),
+            # run SentenceTransformer cleanly on CPU rather than risking CUDA OOM -> TF-IDF degradation.
+            if target_dev.type == "cuda" and torch.cuda.is_available():
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(target_dev)
+                    if free_b < int(3.5 * (1024 ** 3)):
+                        target_dev = torch.device("cpu")
+                except Exception:
+                    pass
+            st_device_str = str(target_dev)
             model = None
             emb = None
             try:
                 try:
-                    model = SentenceTransformer(self.embedding_model_name, local_files_only=True)
+                    model = SentenceTransformer(self.embedding_model_name, device=st_device_str, local_files_only=True)
                 except Exception:
                     try:
-                        model = SentenceTransformer(self.embedding_model_name, cache_folder=str(models_dir), local_files_only=True)
+                        model = SentenceTransformer(
+                            self.embedding_model_name,
+                            cache_folder=str(models_dir),
+                            device=st_device_str,
+                            local_files_only=True,
+                        )
                     except Exception:
-                        model = SentenceTransformer(self.embedding_model_name, cache_folder=str(models_dir), local_files_only=False)
+                        model = SentenceTransformer(
+                            self.embedding_model_name,
+                            cache_folder=str(models_dir),
+                            device=st_device_str,
+                            local_files_only=False,
+                        )
                 emb_batch_size = resolve_dynamic_batch_size(
-                    device=get_optimal_device(self.device),
+                    device=target_dev,
                     requested_batch_size=self.batch_size,
                     items=[{"prompt": t} for t in texts],
                 )
@@ -163,7 +184,8 @@ class ThemeClusteringEngine:
                         pass
                 del model, emb
                 clear_device_memory()
-        except Exception:
+        except Exception as emb_err:
+            print(f"   -> Warning: SentenceTransformer theme embedding fallback triggered ({emb_err}); using normalized TF-IDF vectors.")
             vocab: Dict[str, int] = {}
             tokenized: List[List[str]] = []
             for t in texts:
@@ -543,6 +565,7 @@ class ThemeClusteringEngine:
         self,
         master_themes: Optional[List[str]] = None,
         master_domain: Optional[str] = None,
+        themes_signature: Optional[str] = None,
     ) -> Path:
         if not self.partitions:
             self.cluster_themes()
@@ -562,16 +585,16 @@ class ThemeClusteringEngine:
                     c_data["master_theme_name"] = clean_name
                     c_data["label"] = f"Master Theme #{idx + 1}: {clean_name}"
 
+        summary_payload: Dict[str, Any] = {
+            "master_domain": resolved_domain,
+            "active_partition": active_key,
+            "total_themes": len(self.raw_themes),
+            "partitions": self.partitions,
+        }
+        if themes_signature:
+            summary_payload["themes_signature"] = themes_signature
+
         summary_path = self.output_dir / "clustering_summary.json"
         with open(summary_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "master_domain": resolved_domain,
-                    "active_partition": active_key,
-                    "total_themes": len(self.raw_themes),
-                    "partitions": self.partitions,
-                },
-                f,
-                indent=2,
-            )
+            json.dump(summary_payload, f, indent=2)
         return summary_path

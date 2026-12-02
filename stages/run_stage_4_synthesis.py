@@ -252,16 +252,31 @@ def main() -> None:
     comm_topology = load_json(comm_file, required=False)
 
     resolved_targets_path = Path(RESOLVED_TARGETS_OUTPUT_DIR) / "resolved_community_targets.json"
-    if comm_topology:
+    comm_targets = None
+    if (
+        resolved_targets_path.exists()
+        and (not comm_file.exists() or resolved_targets_path.stat().st_mtime >= comm_file.stat().st_mtime)
+    ):
+        existing_resolved = load_json(resolved_targets_path, required=False)
+        if isinstance(existing_resolved, dict) and existing_resolved.get("targets") is not None:
+            print(f"   -> Reusing Stage 3 resolved targets at: {resolved_targets_path}")
+            comm_targets = existing_resolved
+
+    if comm_targets is None and comm_topology:
+        from src.config import deep_merge, settings as topo_settings
+        import copy
+
+        merged_cfg = copy.deepcopy(topo_settings)
+        deep_merge(merged_cfg, config)
         comm_target_file = TargetResolver.export_resolved_targets_json(
             comm_topology,
             "community",
             refined_triplets,
-            config,
+            merged_cfg,
             Path(RESOLVED_TARGETS_OUTPUT_DIR),
         )
         comm_targets = load_json(comm_target_file)
-    elif resolved_targets_path.exists():
+    elif comm_targets is None and resolved_targets_path.exists():
         print(f"   -> Using pre-existing resolved targets at: {resolved_targets_path}")
         comm_targets = load_json(resolved_targets_path)
     elif DRY_RUN:

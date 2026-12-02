@@ -5,6 +5,8 @@ SemanticPrism Stage 1: Full Extraction Pipeline Orchestrator (Powered by PrismRu
 from __future__ import annotations
 
 from collections import defaultdict
+import csv
+import hashlib
 import json
 import math
 import os
@@ -152,6 +154,8 @@ class SemanticPrismStage1Pipeline:
         self.map_max_themes_per_cluster = map_max_themes_per_cluster
         self.manifold_edge_threshold = manifold_edge_threshold
         self.micro_cluster_ratio = micro_cluster_ratio
+        self._active_theme_safe_names: Optional[Set[str]] = None
+        self._active_triple_safe_names: Optional[Set[str]] = None
 
         root_out = Path(self.outputs_dir)
         self.out_dir = root_out / "01_extraction"
@@ -917,8 +921,10 @@ class SemanticPrismStage1Pipeline:
         is_dry = self.dry_run if dry_run is None else dry_run
         print(f"=== Phase 1: Global Theme Discovery (Model: {self.model_name}) ===")
         total_docs = len(documents)
+        cohort_safe_names = {self.sanitize_filename(d["id"]) for d in documents}
+        self._active_theme_safe_names = cohort_safe_names
         if total_docs == 0:
-            return self.aggregate_themes()
+            return self.aggregate_themes(allowed_safe_names=cohort_safe_names)
 
         theme_template = {
             "version": "1.0",
@@ -972,12 +978,6 @@ class SemanticPrismStage1Pipeline:
 
             if self.resume_mode == "skip" and theme_file_path.exists():
                 print(f"-> [{doc_idx}/{total_docs}] Skipping theme discovery for: {doc_id} (already exists on disk)")
-                try:
-                    cached = json.loads(theme_file_path.read_text(encoding="utf-8"))
-                    for t in cached:
-                        self.context.all_discovered_themes.append(Theme.model_validate(t))
-                except Exception:
-                    pass
                 continue
 
             doc_chunks = self.chunk_text(doc["text"], effective_theme_words)
@@ -1000,7 +1000,7 @@ class SemanticPrismStage1Pipeline:
                 chunk_meta_by_uid[chunk_uid] = row_meta
 
         if not chunk_rows:
-            return self.aggregate_themes()
+            return self.aggregate_themes(allowed_safe_names=cohort_safe_names)
 
         total_pending_docs = len(doc_expected_chunks)
         save_lock = threading.Lock()
@@ -1018,7 +1018,6 @@ class SemanticPrismStage1Pipeline:
             out_file = self.themes_dir / f"{safe_name}_themes.json"
             with open(out_file, "w", encoding="utf-8") as f:
                 json.dump([t.model_dump() for t in doc_themes], f, indent=2)
-            self.context.all_discovered_themes.extend(doc_themes)
             self._log_checkpoint(
                 "Phase 1: Themes",
                 f"Saved '{out_file.name}' ({len(doc_themes)} themes) — "
@@ -1112,31 +1111,37 @@ class SemanticPrismStage1Pipeline:
             if doc_id not in saved_doc_ids:
                 _flush_doc_themes(doc_id)
 
-        return self.aggregate_themes()
+        return self.aggregate_themes(allowed_safe_names=cohort_safe_names)
 
-    def aggregate_themes(self) -> List[Theme]:
+    def aggregate_themes(self, allowed_safe_names: Optional[Set[str]] = None) -> List[Theme]:
         """Phase 1.5: Consolidate individual *_themes.json files into all_themes.json."""
         print("\n=== Phase 1.5: Theme Aggregation ===")
+        eff_allowed = allowed_safe_names if allowed_safe_names is not None else self._active_theme_safe_names
         all_themes: List[Dict[str, Any]] = []
         for fpath in sorted(self.themes_dir.glob("*_themes.json")):
+            if eff_allowed is not None:
+                doc_safe = fpath.name[: -len("_themes.json")]
+                if doc_safe not in eff_allowed:
+                    continue
             try:
                 data = json.loads(fpath.read_text(encoding="utf-8"))
                 all_themes.extend(data)
             except Exception as e:
                 print(f"Warning: Failed to load theme file {fpath.name}: {e}")
 
-        if not all_themes and (self.out_dir / "all_themes.json").exists():
+        if not all_themes and eff_allowed is None and (self.out_dir / "all_themes.json").exists():
             all_themes = json.loads((self.out_dir / "all_themes.json").read_text(encoding="utf-8"))
 
         self.context.all_discovered_themes = [Theme.model_validate(t) for t in all_themes]
-        if all_themes:
+        if all_themes or eff_allowed is not None:
             out_all = self.out_dir / "all_themes.json"
             with open(out_all, "w", encoding="utf-8") as f:
                 json.dump([t.model_dump() for t in self.context.all_discovered_themes], f, indent=2)
-            self._log_checkpoint(
-                "Phase 1.5: Aggregation",
-                f"Saved '{out_all.name}' ({len(self.context.all_discovered_themes)} total themes)",
-            )
+            if all_themes:
+                self._log_checkpoint(
+                    "Phase 1.5: Aggregation",
+                    f"Saved '{out_all.name}' ({len(self.context.all_discovered_themes)} total themes)",
+                )
         return self.context.all_discovered_themes
 
     # =========================================================================
@@ -1208,10 +1213,28 @@ class SemanticPrismStage1Pipeline:
 
         master_path = self.out_dir / "master_themes.json"
         mapping_path = self.out_dir / "theme_mapping_clusters.json"
+        summary_check_path = self.out_dir / "clustering_summary.json"
+        themes_signature = hashlib.sha256(
+            json.dumps([t.title for t in self.context.all_discovered_themes], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
 
         if not force and self.resume_mode == "skip" and master_path.exists() and mapping_path.exists():
-            print("-> Skipping master theme synthesis (already exists on disk). Loading existing master themes...")
-            return self.load_master_themes()
+            is_stale = False
+            if summary_check_path.exists():
+                try:
+                    prev_sum = json.loads(summary_check_path.read_text(encoding="utf-8"))
+                    prev_sig = prev_sum.get("themes_signature")
+                    prev_count = prev_sum.get("total_themes")
+                    if prev_sig and prev_sig != themes_signature:
+                        is_stale = True
+                    elif prev_count is not None and int(prev_count) != len(self.context.all_discovered_themes):
+                        is_stale = True
+                except Exception:
+                    pass
+            if not is_stale:
+                print("-> Skipping master theme synthesis (already exists on disk). Loading existing master themes...")
+                return self.load_master_themes()
+            print("-> Discovered themes changed since previous run; regenerating master ontology...")
 
         if self.manage_vram:
             clear_device_memory()
@@ -1461,6 +1484,7 @@ class SemanticPrismStage1Pipeline:
         summary_path = cluster_engine.export_clustering_summary(
             master_themes=master_res.master_themes,
             master_domain=master_res.master_domain,
+            themes_signature=themes_signature,
         )
         self._log_checkpoint("Phase 2.5: Clustering Summary", f"Saved '{summary_path.name}'")
         self._export_cluster_theme_mapping(active_partition, master_res.master_themes)
@@ -1482,8 +1506,10 @@ class SemanticPrismStage1Pipeline:
         is_dry = self.dry_run if dry_run is None else dry_run
         print(f"\n=== Phase 3: Global Triple Extraction (Model: {self.model_name}) ===")
         total_docs = len(documents)
+        cohort_safe_names = {self.sanitize_filename(d["id"]) for d in documents}
+        self._active_triple_safe_names = cohort_safe_names
         if total_docs == 0:
-            return self.aggregate_triplets()
+            return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
         if not self.context.master_themes:
             self.load_master_themes()
@@ -1636,7 +1662,7 @@ class SemanticPrismStage1Pipeline:
                 chunk_meta_by_uid[chunk_uid] = row_meta
 
         if not chunk_rows:
-            return self.aggregate_triplets()
+            return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
         total_pending_docs = len(doc_expected_chunks)
         save_lock = threading.Lock()
@@ -1880,15 +1906,20 @@ class SemanticPrismStage1Pipeline:
             if doc_id not in saved_doc_ids:
                 _flush_doc_triples(doc_id)
 
-        return self.aggregate_triplets()
+        return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
-    def aggregate_triplets(self) -> List[Dict[str, Any]]:
+    def aggregate_triplets(self, allowed_safe_names: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         """Phase 3.5: Consolidate all *_triplets.json files into original_triplets.json and triplet_counts.csv."""
         print("\n=== Phase 3.5: Triple Aggregation ===")
+        eff_allowed = allowed_safe_names if allowed_safe_names is not None else self._active_triple_safe_names
         all_triples: List[Dict[str, Any]] = []
         processed_docs: Set[str] = set()
 
         for fpath in sorted(self.triples_dir.glob("*_triplets.json")):
+            if eff_allowed is not None:
+                doc_safe = fpath.name[: -len("_triplets.json")]
+                if doc_safe not in eff_allowed:
+                    continue
             try:
                 triples_data = json.loads(fpath.read_text(encoding="utf-8"))
                 all_triples.extend(triples_data)
@@ -1911,10 +1942,11 @@ class SemanticPrismStage1Pipeline:
             counts[doc] = counts.get(doc, 0) + 1
 
         csv_path = self.out_dir / "triplet_counts.csv"
-        with open(csv_path, "w", encoding="utf-8") as f:
-            f.write("document_name,triplet_count\n")
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["document_name", "triplet_count"])
             for doc, count in sorted(counts.items()):
-                f.write(f"{doc},{count}\n")
+                writer.writerow([doc, count])
 
         self._log_checkpoint(
             "Phase 3.5: Aggregation",

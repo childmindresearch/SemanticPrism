@@ -341,6 +341,8 @@ class DataAggregator:
         drop_empty_records: bool = True,
         drop_empty_tables: bool = True,
         print_checkpoints: bool = True,
+        allowed_doc_ids: Optional[Set[str]] = None,
+        allowed_schemas: Optional[Set[Tuple[str, str]]] = None,
     ):
         self.extracts_dir = Path(extracts_dir)
         self.tables_dir = Path(tables_dir)
@@ -355,6 +357,12 @@ class DataAggregator:
         self.drop_empty_records = drop_empty_records
         self.drop_empty_tables = drop_empty_tables
         self.print_checkpoints = print_checkpoints
+        self.allowed_doc_ids = (
+            {str(d) for d in allowed_doc_ids} | {_sanitize_identifier(str(d)) for d in allowed_doc_ids}
+            if allowed_doc_ids is not None
+            else None
+        )
+        self.allowed_schemas = set(allowed_schemas) if allowed_schemas is not None else None
 
     @staticmethod
     def parse_extraction_filename(file_path: Path) -> Tuple[str, str, str]:
@@ -382,6 +390,12 @@ class DataAggregator:
 
         for jf in json_files:
             doc_id, module_name, schema_name = self.parse_extraction_filename(jf)
+            if self.allowed_doc_ids is not None:
+                if doc_id not in self.allowed_doc_ids and jf.parent.name not in self.allowed_doc_ids:
+                    continue
+            if self.allowed_schemas is not None:
+                if (module_name, schema_name) not in self.allowed_schemas:
+                    continue
             try:
                 content = json.loads(jf.read_text(encoding="utf-8"))
             except Exception as e:
@@ -486,6 +500,13 @@ class DataAggregator:
         }
 
     def _export_csvs(self, all_tables: Dict[str, List[Dict[str, Any]]]) -> None:
+        expected_csv_names = {_sanitize_identifier(t_name) + ".csv" for t_name, rows in all_tables.items() if rows}
+        for stale_csv in self.tables_dir.glob("*.csv"):
+            if stale_csv.name not in expected_csv_names:
+                try:
+                    stale_csv.unlink()
+                except Exception:
+                    pass
         for table_name, rows in all_tables.items():
             if not rows:
                 continue

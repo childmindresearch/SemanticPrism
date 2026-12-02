@@ -16,11 +16,10 @@ Workflow Phases & Output Artifacts:
   - Phase 2 : Corpus Loading & Overlapping Word-Window Chunking
   - Phase 3 : Two-Pass Hardware-Batched Extraction via PrismRunner
               * Pass 3a: Fast Multi-Schema Relevance Triage (TriageResult)
-              * Pass 3b: Targeted Single-Schema Deep Extraction + Chunk-Level Caching
+              * Pass 3b: Fixed Static Schema Envelope & Single-Schema Deep Extraction (WAL SQLite Cache)
               * Pass 3c: Exact Verbatim Chunk Consolidation (merge_pydantic_instances)
+              * outputs/05_extraction/extraction_state.db
               * outputs/05_extraction/extracts/<doc_id>/<doc_id>__<module>__<Class>.json
-              * outputs/05_extraction/extracts/<doc_id>/chunks/<module>.<Class>/<doc_id>_chunk_<i>.json
-              * outputs/05_extraction/extracts/<doc_id>/.completed.json
               * outputs/payload_text/stage_05_extraction/<Class>.txt
   - Phase 4 : Relational & Consolidated Wide-Table Aggregation
               * outputs/05_extraction/aggregated_tables/<Schema>.csv & <Schema>_<child>.csv

@@ -463,6 +463,378 @@ class TestStage2RefinementVRAMAndMMRCap(unittest.TestCase):
             pipe.prism.unload.assert_called_once_with(clear_cache=True)
 
 
+class TestStage1CohortIsolationAndCSVEscaping(unittest.TestCase):
+    def test_cohort_scoping_excludes_stale_testdocs_and_escapes_csv_ids(self) -> None:
+        import csv
+        from src.extraction.pipeline import SemanticPrismStage1Pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe = SemanticPrismStage1Pipeline(outputs_dir=str(root), print_checkpoints=False)
+
+            # Simulate leftover quickstart testdocs artifacts alongside a real cohort doc with commas & quotes
+            real_doc_id = 'patient_01, visit "A"'
+            real_safe = pipe.sanitize_filename(real_doc_id)
+
+            (pipe.themes_dir / "doc_1_themes.json").write_text(
+                json.dumps([{"title": "Stale Testdoc Theme", "summary": "Leftover quickstart theme"}]),
+                encoding="utf-8",
+            )
+            (pipe.themes_dir / f"{real_safe}_themes.json").write_text(
+                json.dumps([{"title": "Acute Renal Dysfunction", "summary": "Elevated creatinine"}]),
+                encoding="utf-8",
+            )
+
+            (pipe.triples_dir / "doc_1_triplets.json").write_text(
+                json.dumps([
+                    {
+                        "subject": "testdoc",
+                        "predicate": "has",
+                        "object": "noise",
+                        "source_document": "doc_1",
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            (pipe.triples_dir / f"{real_safe}_triplets.json").write_text(
+                json.dumps([
+                    {
+                        "subject": "patient",
+                        "predicate": "exhibits",
+                        "object": "elevated creatinine",
+                        "source_document": real_doc_id,
+                    }
+                ]),
+                encoding="utf-8",
+            )
+
+            scoped_themes = pipe.aggregate_themes(allowed_safe_names={real_safe})
+            self.assertEqual([t.title for t in scoped_themes], ["Acute Renal Dysfunction"])
+
+            scoped_triples = pipe.aggregate_triplets(allowed_safe_names={real_safe})
+            self.assertEqual(len(scoped_triples), 1)
+            self.assertEqual(scoped_triples[0]["source_document"], real_doc_id)
+
+            # Verify RFC-4180 CSV escaping for document IDs containing commas and quotes
+            with open(pipe.out_dir / "triplet_counts.csv", "r", newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[0], ["document_name", "triplet_count"])
+            self.assertEqual(rows[1], [real_doc_id, "1"])
+
+            # Standalone unscoped call (None) preserves backward compatibility by reading all files
+            all_themes = pipe.aggregate_themes(allowed_safe_names=None)
+            self.assertEqual(len(all_themes), 2)
+
+    def test_synthesize_master_themes_detects_stale_theme_signature(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+        from src.extraction.pipeline import SemanticPrismStage1Pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe = SemanticPrismStage1Pipeline(outputs_dir=str(root), resume_mode="skip", print_checkpoints=False)
+
+            (pipe.themes_dir / "doc_a_themes.json").write_text(
+                json.dumps([{"title": "Sleep Disturbance", "summary": "Insomnia symptoms"}]),
+                encoding="utf-8",
+            )
+            pipe.aggregate_themes()
+
+            # Write matching master_themes.json, theme_mapping_clusters.json, and matching signature
+            sig_v1 = hashlib.sha256(
+                json.dumps(["Sleep Disturbance"], ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            (pipe.out_dir / "master_themes.json").write_text(
+                json.dumps({
+                    "master_domain": "Clinical Psychiatry",
+                    "master_themes": ["Sleep Disorders"],
+                }),
+                encoding="utf-8",
+            )
+            (pipe.out_dir / "theme_mapping_clusters.json").write_text(
+                json.dumps({"Sleep Disorders": [{"raw_theme": "Sleep Disturbance", "confidence": "high"}]}),
+                encoding="utf-8",
+            )
+            (pipe.out_dir / "clustering_summary.json").write_text(
+                json.dumps({"total_themes": 1, "themes_signature": sig_v1}),
+                encoding="utf-8",
+            )
+
+            # Matching signature -> skips clustering and returns existing master_themes.json
+            res_cached = pipe.synthesize_master_themes(dry_run=True)
+            self.assertIsNotNone(res_cached)
+            self.assertEqual(res_cached.master_themes[0], "Sleep Disorders")
+
+            # Change discovered themes on disk -> stale signature triggers re-clustering
+            (pipe.themes_dir / "doc_b_themes.json").write_text(
+                json.dumps([{"title": "Cardiometabolic Risk", "summary": "Hypertension"}]),
+                encoding="utf-8",
+            )
+            with patch("src.extraction.pipeline.ThemeClusteringEngine") as mock_cls:
+                mock_inst = mock_cls.return_value
+                mock_inst.cluster_themes.return_value = {
+                    "partitions": {"default": {"clusters": {}}},
+                    "active_exemplars": [],
+                }
+                mock_inst.get_active_partition.return_value = {"clusters": {}}
+                pipe.synthesize_master_themes(dry_run=True)
+                mock_cls.assert_called_once()
+
+
+class TestStage3AndStage4Boundary(unittest.TestCase):
+    def test_single_canonical_target_resolver_and_boundary_degree_accounting(self) -> None:
+        import numpy as np
+        from unittest.mock import patch
+        from src.synthesis import TargetResolver as SynthTargetResolver
+        from src.topology.resolver import TargetResolver as TopoTargetResolver
+
+        self.assertIs(SynthTargetResolver, TopoTargetResolver)
+
+        topology = {
+            "global_hubs": ["patient"],
+            "communities": [
+                {"community_id": 0, "nodes": ["anxiety", "worry", "insomnia", "restlessness"]},
+                {"community_id": 1, "nodes": ["hypertension", "tachycardia", "chest pain", "dyspnea"]},
+            ],
+            "orphans": [],
+        }
+        # Intra-community edges plus a cross-community edge (insomnia -> tachycardia) and a global hub edge
+        triplets = [
+            {"subject": "anxiety", "predicate": "causes", "object": "worry"},
+            {"subject": "worry", "predicate": "triggers", "object": "insomnia"},
+            {"subject": "insomnia", "predicate": "co_occurs_with", "object": "restlessness"},
+            {"subject": "hypertension", "predicate": "associated_with", "object": "tachycardia"},
+            {"subject": "tachycardia", "predicate": "causes", "object": "chest pain"},
+            {"subject": "chest pain", "predicate": "accompanied_by", "object": "dyspnea"},
+            {"subject": "insomnia", "predicate": "worsens", "object": "tachycardia"},
+            {"subject": "patient", "predicate": "reports", "object": "anxiety"},
+        ]
+        fake_embs = {
+            node: np.full(8, float(idx + 1), dtype=np.float32) / np.sqrt(8.0)
+            for idx, node in enumerate(
+                ["anxiety", "worry", "insomnia", "restlessness", "hypertension", "tachycardia", "chest pain", "dyspnea"]
+            )
+        }
+        cfg = {
+            "synthesis": {"min_cluster_size": 3, "max_triplets_per_target": 100},
+            "topology": {
+                "semantic_clustering": {
+                    "center_agglomeration_embeddings": False,
+                    "exclude_hub_triplets_from_communities": True,
+                },
+                "architectural_tiers": {"enabled": True},
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            with (
+                patch.object(TopoTargetResolver, "_get_or_load_concept_embeddings", return_value=fake_embs),
+                patch.object(TopoTargetResolver, "center_concept_embeddings", wraps=TopoTargetResolver.center_concept_embeddings) as spy_center,
+            ):
+                out_json = TopoTargetResolver.export_resolved_targets_json(
+                    topology=topology,
+                    path_type="community",
+                    output_dir=out_dir,
+                    config=cfg,
+                    refined_triplets=triplets,
+                )
+                # Respects topology.semantic_clustering.center_agglomeration_embeddings == False
+                spy_center.assert_not_called()
+
+            exported = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(exported["global_hubs"], ["patient"])
+
+            tiers_payload = json.loads((out_dir / "community_architectural_tiers.json").read_text(encoding="utf-8"))
+            comm0_rec = next(c for c in tiers_payload if c["community_id"] == 0)
+            comm0_entities = {
+                e["entity"]: e
+                for tier_key in ("tier_1_nucleus", "tier_2_mechanics", "tier_3_modifiers")
+                for e in comm0_rec.get(tier_key, [])
+            }
+            # Cross-community edge (insomnia -> tachycardia) gives insomnia boundary_degree == 1 (while hub edge was excluded)
+            self.assertEqual(comm0_entities["insomnia"]["boundary_degree"], 1)
+            self.assertEqual(comm0_entities["anxiety"]["boundary_degree"], 0)
+
+    def test_partition_louvain_fallback_and_comparative_csv_sign_formatting(self) -> None:
+        import networkx as nx
+        from unittest.mock import patch
+        from src.topology import graph_builder
+        from src.topology.tabular_exporter import TopologyTabularExporter
+
+        # Two dense 5-cliques connected by a single weak bridge edge
+        ug = nx.Graph()
+        for i in range(5):
+            for j in range(i + 1, 5):
+                ug.add_edge(f"a_{i}", f"a_{j}", weight=5.0)
+                ug.add_edge(f"b_{i}", f"b_{j}", weight=5.0)
+        ug.add_edge("a_0", "b_0", weight=0.1)
+
+        with patch.object(graph_builder, "algorithms", None):
+            with patch.dict("sys.modules", {"leidenalg": None, "igraph": None}):
+                comms = graph_builder._partition_undirected_graph(ug, resolution=1.0, weighted=True)
+        # Louvain fallback separates the two cliques rather than collapsing into 1 connected component
+        self.assertGreaterEqual(len(comms), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_out = Path(tmp) / "comparative.csv"
+            exporter = TopologyTabularExporter()
+            exporter.export_comparative_summary(
+                raw_diag={"baseline_modularity": {"leiden_raw_modularity": 0.2000}},
+                core_diag={"modular_separation": {"core_leiden_modularity": 0.4500}},
+                separation_report={
+                    "modularity_enhancement": {
+                        "raw_modularity_q": 0.2000,
+                        "core_modularity_q": 0.4500,
+                        "modularity_gain_delta_q": 0.2500,
+                        "percent_modularity_increase": 125.0,
+                    }
+                },
+                output_path=csv_out,
+            )
+            csv_txt = csv_out.read_text(encoding="utf-8")
+            self.assertIn("+0.2500 (+125.0%)", csv_txt)
+            self.assertNotIn("++", csv_txt)
+            self.assertNotIn("+-", csv_txt)
+
+
+class TestStage5HybridBatchCohortAndSchemaHash(unittest.TestCase):
+    def test_hybrid_qwen36_batch_sizing_accounts_for_linear_attention_and_mlp(self) -> None:
+        from unittest.mock import patch
+
+        class PureGQAConfig:
+            num_hidden_layers = 64
+            num_attention_heads = 40
+            num_key_value_heads = 8
+            hidden_size = 5120
+            head_dim = 128
+            intermediate_size = 5120
+            vocab_size = 152064
+
+        class HybridQwen36Config:
+            num_hidden_layers = 64
+            num_attention_heads = 40
+            num_key_value_heads = 8
+            hidden_size = 5120
+            head_dim = 128
+            intermediate_size = 17408
+            vocab_size = 248320
+            layer_types = ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 16
+            linear_num_key_heads = 16
+            linear_num_value_heads = 32
+            linear_key_head_dim = 128
+            linear_value_head_dim = 128
+            linear_conv_kernel_dim = 4
+
+        class DummyModel:
+            def __init__(self, cfg):
+                self.config = cfg
+
+        items = [{"id": f"c_{i}", "text": "clinical " * 2800} for i in range(40)]
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            return
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(18 * 1024**3, 95 * 1024**3)),
+            patch("torch.cuda.memory_allocated", return_value=55 * 1024**3),
+            patch("torch.cuda.memory_reserved", return_value=56 * 1024**3),
+        ):
+            b_gqa = resolve_stage5_batch_size(
+                "auto", DummyModel(PureGQAConfig()), "cuda", items, sys_prompt_tokens=2000, max_new_tokens=1280
+            )
+            b_hybrid = resolve_stage5_batch_size(
+                "auto", DummyModel(HybridQwen36Config()), "cuda", items, sys_prompt_tokens=2000, max_new_tokens=1280
+            )
+        self.assertGreaterEqual(b_hybrid, 1)
+        self.assertLessEqual(b_hybrid, b_gqa)
+
+    def test_aggregator_cohort_filtering_and_non_disruptive_schema_hash_migration(self) -> None:
+        from typing import Optional
+        from pydantic import BaseModel
+        from src.mapping.schemas import SchemaMeta
+
+        class VisitSchemaV1(BaseModel):
+            heart_rate: Optional[int] = None
+
+        class VisitSchemaV2(BaseModel):
+            heart_rate: Optional[int] = None
+            systolic_bp: Optional[int] = None
+
+        meta_v1 = SchemaMeta(
+            name="VisitSchema",
+            schema_cls=VisitSchemaV1,
+            source_file=Path("mod.py"),
+            module_name="mod",
+            is_top_level=True,
+            is_child=False,
+            referenced_models=set(),
+        )
+        meta_v2 = SchemaMeta(
+            name="VisitSchema",
+            schema_cls=VisitSchemaV2,
+            source_file=Path("mod.py"),
+            module_name="mod",
+            is_top_level=True,
+            is_child=False,
+            referenced_models=set(),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ext_dir = root / "05_extraction" / "extracts"
+            tbl_dir = root / "05_extraction" / "aggregated_tables"
+            tbl_dir.mkdir(parents=True)
+            (tbl_dir / "obsolete_table.csv").write_text("stale,data\n1,2\n", encoding="utf-8")
+
+            # Simulate an older pre-migration SQLite DB without `schema_hash` column
+            db_path = root / "05_extraction" / "extraction_state.db"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "CREATE TABLE completed_doc_schemas ("
+                    "doc_id TEXT NOT NULL, qualified_name TEXT NOT NULL, is_populated INTEGER NOT NULL DEFAULT 0, "
+                    "PRIMARY KEY (doc_id, qualified_name))"
+                )
+                conn.execute(
+                    "INSERT INTO completed_doc_schemas (doc_id, qualified_name, is_populated) VALUES ('legacy_active_doc', 'mod.VisitSchema', 0)"
+                )
+                conn.commit()
+
+            tracker = ResumeTracker(ext_dir, mode="skip")
+            # Active in-progress row with empty migrated schema_hash MUST remain valid!
+            self.assertTrue(tracker.is_schema_completed("legacy_active_doc", meta_v1))
+
+            # Newly saved completion records schema_hash for V1; changing schema to V2 invalidates it cleanly
+            tracker.save_extraction("cohort_doc_1", meta_v1, {"heart_rate": 72})
+            self.assertTrue(tracker.is_schema_completed("cohort_doc_1", meta_v1))
+            self.assertFalse(tracker.is_schema_completed("cohort_doc_1", meta_v2))
+            tracker.save_extraction("cohort_doc_1", meta_v2, {"heart_rate": 72, "systolic_bp": 118})
+            tracker.close()
+
+            # Write leftover testdoc extraction that must be excluded when allowed_doc_ids is passed
+            stale_dir = ext_dir / "doc_1"
+            stale_dir.mkdir(parents=True)
+            (stale_dir / "doc_1__mod__VisitSchema.json").write_text(
+                json.dumps({"heart_rate": 999}), encoding="utf-8"
+            )
+
+            agg = DataAggregator(
+                extracts_dir=ext_dir,
+                tables_dir=tbl_dir,
+                allowed_doc_ids={"cohort_doc_1"},
+            )
+            stats = agg.run()
+            self.assertEqual(stats["wide_rows"], 1)
+            self.assertFalse((tbl_dir / "obsolete_table.csv").exists())
+
+            # Master pipeline summary reads Stage 5 stats directly from extraction_state.db
+            full_summary, _ = generate_pipeline_summary(outputs_dir=root, total_duration=5.0)
+            self.assertIn("- 2 documents processed", full_summary)
+            self.assertIn("- 1/2 populated (document, schema) extraction files", full_summary)
+
+
 if __name__ == "__main__":
     unittest.main()
 

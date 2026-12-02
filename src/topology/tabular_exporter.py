@@ -165,7 +165,7 @@ class TopologyTabularExporter:
 
             # Modularity & Communities
             ("Modularity & Communities", "Leiden Modularity (Q)", f"{raw_q:.4f}", f"{core_q:.4f}", f"{core_q:.4f}",
-             f"+{delta_q:+.4f} (+{pct_q_gain:.1f}%)",
+             f"{delta_q:+.4f} ({pct_q_gain:+.1f}%)",
              "Modularity more than doubles on the pruned graph"),
             ("Modularity & Communities", "Discovered Communities", raw_mod.get("leiden_raw_community_count", 0),
              core_mod.get("core_communities_count", 0), core_mod.get("core_communities_count", 0),

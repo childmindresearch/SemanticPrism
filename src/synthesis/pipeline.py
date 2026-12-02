@@ -71,8 +71,13 @@ from src.synthesis.sanitizers import (
 #                  schema synthesis and ontology consolidation (e.g., "Qwen/Qwen3-Coder-30B-A3B-Instruct",
 #                  "Qwen/Qwen3-Coder-Next", or "Qwen/Qwen2.5-Coder-32B-Instruct").
 
+try:
+    from model_config import CODER_MODEL as _DEFAULT_CODER_MODEL
+except Exception:
+    _DEFAULT_CODER_MODEL = "Qwen/Qwen2.5-Coder-32B-Instruct"
+
 # --- 1. Generative LLM & Hardware Settings ---
-MODEL_NAME: str = "Qwen/Qwen2.5-Coder-32B-Instruct"    # Causal/Coding LLM for Stage 4 (~65 GB bf16, 128K native context)
+MODEL_NAME: str = _DEFAULT_CODER_MODEL                 # Causal/Coding LLM for Stage 4 (from model_config.py)
 DEVICE: str = "auto"                                   # "auto", "cuda", "mps", or "cpu"
 TORCH_DTYPE: str = "auto"                              # "auto", "bfloat16", "float16", or "float32"
 LOAD_IN_4BIT: bool = False                             # Enable 4-bit NF4 quantization (CUDA bitsandbytes)
@@ -145,289 +150,13 @@ def configure_synthesis_defaults(**overrides: Any) -> None:
     )
 
 # ============================================================================
-# TARGET RESOLVER (Exact match with src/topology/resolver.py)
+# TARGET RESOLVER (Canonical import from src.topology.resolver)
 # ============================================================================
 
-class TargetResolver:
-    """
-    Target qualification and triplet filtering criteria used by Stage 4 for LLM synthesis.
-    Provides methods to resolve qualified community targets and filter/cap triplet payloads
-    based on local community centrality and intra-cluster edge priority.
-    """
-
-    @staticmethod
-    def resolve_effective_min_cluster_size(topology: Dict[str, Any], configured_min_size: int = MIN_CLUSTER_SIZE) -> int:
-        """
-        Adapts min_cluster_size to corpus scale so smaller corpora (e.g., 5-20 documents)
-        do not have most or all of their communities filtered out by a static 15-node floor.
-        """
-        raw_hubs_set = set(topology.get("global_hubs", []))
-        comm_sizes = [
-            len([n for n in comm.get("nodes", []) if n not in raw_hubs_set])
-            for comm in topology.get("communities", [])
-        ]
-        comm_sizes = [s for s in comm_sizes if s > 0]
-        if not comm_sizes:
-            return configured_min_size
-
-        total_comm_nodes = sum(comm_sizes)
-        if total_comm_nodes >= 500:
-            return configured_min_size
-
-        effective_min = max(4, min(configured_min_size, int(total_comm_nodes * 0.03)))
-        qualifying = [s for s in comm_sizes if s >= effective_min]
-        viable = sorted([s for s in comm_sizes if s >= 4], reverse=True)
-        if len(qualifying) < min(4, len(viable)) and viable:
-            target_idx = min(5, len(viable)) - 1
-            effective_min = min(effective_min, viable[target_idx])
-
-        return max(3, effective_min)
-
-    @staticmethod
-    def qualify_and_resolve_targets(
-        topology: Dict[str, Any],
-        config: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        Resolves qualified community targets (>= effective min_cluster_size).
-        """
-        configured_min_size = (
-            config.get("synthesis", {}).get("min_cluster_size", MIN_CLUSTER_SIZE)
-            if config
-            else MIN_CLUSTER_SIZE
-        )
-        min_cluster_size = TargetResolver.resolve_effective_min_cluster_size(topology, configured_min_size)
-        raw_hubs_set = set(topology.get("global_hubs", []))
-
-        targets = []
-        for comm in topology.get("communities", []):
-            nodes_in_comm = [n for n in comm.get("nodes", []) if n not in raw_hubs_set]
-            if len(nodes_in_comm) >= min_cluster_size:
-                c_id = comm.get("community_id")
-                targets.append({
-                    "type": "community",
-                    "id": c_id,
-                    "nodes": nodes_in_comm,
-                    "merged_from": comm.get("merged_from", [c_id]),
-                })
-
-        targets.sort(key=lambda x: len(x["nodes"]), reverse=True)
-        return targets
-
-    @staticmethod
-    def filter_and_cap_triplets(
-        target_nodes: Any,
-        triplets: Any,
-        max_triplets_cap: int = MAX_TRIPLETS_PER_TARGET,
-        config: Optional[Dict[str, Any]] = None,
-        strictly_intra_only: Optional[bool] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        Filters triplets incident to target_nodes and prioritizes them using a
-        coverage-balanced Local Centrality + Contextual Fidelity engine.
-        """
-        # Gracefully handle if caller passed (triplets, target_nodes) in reverse order
-        if isinstance(target_nodes, list) and target_nodes and isinstance(target_nodes[0], dict):
-            target_nodes, triplets = triplets, target_nodes
-
-        target_nodes_norm = {str(n).lower().strip() for n in target_nodes}
-
-        if config:
-            sem_cfg = (
-                config.get("topology", {}).get("semantic_clustering", {})
-                if "topology" in config
-                else config.get("semantic_clustering", {})
-            )
-        else:
-            sem_cfg = {}
-
-        if strictly_intra_only is None:
-            strictly_intra = sem_cfg.get("triplet_payload_mode", TRIPLET_PAYLOAD_MODE) == "strictly_intra_only"
-        else:
-            strictly_intra = bool(strictly_intra_only)
-
-        local_degree = Counter()
-        edge_frequencies = Counter()
-
-        for t in triplets:
-            subj = str(t.get("subject", "")).lower().strip()
-            obj = str(t.get("object", "")).lower().strip()
-            pred = str(t.get("predicate", "")).strip()
-
-            if not subj or not obj:
-                continue
-
-            is_subj_in = subj in target_nodes_norm
-            is_obj_in = obj in target_nodes_norm
-
-            if is_subj_in and is_obj_in:
-                local_degree[subj] += 1
-                local_degree[obj] += 1
-                edge_frequencies[(subj, pred, obj)] += 1
-            elif not strictly_intra and (is_subj_in or is_obj_in):
-                edge_frequencies[(subj, pred, obj)] += 1
-
-        scored_triplets = []
-        for t in triplets:
-            subj = str(t.get("subject", "")).lower().strip()
-            obj = str(t.get("object", "")).lower().strip()
-
-            if not subj or not obj:
-                continue
-
-            is_subj_in = subj in target_nodes_norm
-            is_obj_in = obj in target_nodes_norm
-
-            if strictly_intra:
-                if not (is_subj_in and is_obj_in):
-                    continue
-            else:
-                if not (is_subj_in or is_obj_in):
-                    continue
-
-            pred = str(t.get("predicate", "")).strip()
-            freq = edge_frequencies.get((subj, pred, obj), 1)
-            freq_boost = 1.0 + 0.1 * min(10, freq - 1)
-            fid = max(0.15, min(1.0, float(t.get("contextual_fidelity", 0.70) or 0.70)))
-            quality_mult = 0.60 + 0.40 * fid
-
-            if is_subj_in and is_obj_in:
-                local_sum = local_degree[subj] + local_degree[obj]
-                rank_score = 1000.0 + ((local_sum * freq_boost) * quality_mult) + (12.0 * fid)
-            else:
-                internal_node = subj if is_subj_in else obj
-                anchor_degree = local_degree[internal_node]
-                rank_score = 1.0 + ((anchor_degree * freq_boost) * quality_mult) + (4.0 * fid)
-
-            t_copy = dict(t)
-            t_copy["triplet_rank_score"] = round(float(rank_score), 4)
-            scored_triplets.append((rank_score, subj, pred.lower(), obj, t_copy))
-
-        scored_triplets.sort(key=lambda x: x[0], reverse=True)
-        if max_triplets_cap <= 0:
-            return []
-
-        selected: List[Dict[str, Any]] = []
-        picked_indices: set = set()
-        node_coverage: Counter = Counter()
-        seen_triples: Counter = Counter()
-
-        for idx, (score, s_k, p_k, o_k, t_item) in enumerate(scored_triplets):
-            if len(selected) >= max_triplets_cap:
-                break
-            triple_key = (s_k, p_k, o_k)
-            if (node_coverage[s_k] < 2 or node_coverage[o_k] < 2) and seen_triples[triple_key] == 0:
-                selected.append(t_item)
-                picked_indices.add(idx)
-                node_coverage[s_k] += 1
-                node_coverage[o_k] += 1
-                seen_triples[triple_key] += 1
-
-        if len(selected) < max_triplets_cap:
-            remaining_scored = []
-            for idx, (score, s_k, p_k, o_k, t_item) in enumerate(scored_triplets):
-                if idx in picked_indices:
-                    continue
-                triple_key = (s_k, p_k, o_k)
-                dup_cnt = seen_triples[triple_key]
-                seen_triples[triple_key] += 1
-                if score >= 1000.0:
-                    adj_score = 1000.0 + ((score - 1000.0) / (1.0 + 0.35 * dup_cnt))
-                else:
-                    adj_score = score / (1.0 + 0.35 * dup_cnt)
-                remaining_scored.append((adj_score, t_item))
-
-            remaining_scored.sort(key=lambda x: x[0], reverse=True)
-            slots_left = max_triplets_cap - len(selected)
-            selected.extend(t_item for _, t_item in remaining_scored[:slots_left])
-
-        return selected
-
-    @staticmethod
-    def export_resolved_targets_json(
-        topology: Dict[str, Any],
-        path_type: str = "community",
-        refined_triplets: Optional[List[Dict[str, Any]]] = None,
-        config: Optional[Dict[str, Any]] = None,
-        output_dir: Optional[Path] = None,
-    ) -> Path:
-        """
-        Executes target qualification and triplet centrality capping, and exports
-        resolved_community_targets.json to output_dir with explicit rank scores.
-        """
-        if output_dir is None:
-            output_dir = Path(RESOLVED_TARGETS_OUTPUT_DIR)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        synth_cfg = config.get("synthesis", {}) if config else {}
-        configured_min_size = synth_cfg.get("min_cluster_size", MIN_CLUSTER_SIZE)
-        min_cluster_size = TargetResolver.resolve_effective_min_cluster_size(topology, configured_min_size)
-        max_triplets_cap = synth_cfg.get("max_triplets_per_target", MAX_TRIPLETS_PER_TARGET)
-
-        # Preserve pre-computed architectural_tiers from Stage 3 if available on disk
-        existing_tiers_by_cid: Dict[Any, Any] = {}
-        tiers_file = output_dir / "community_architectural_tiers.json"
-        if tiers_file.exists():
-            try:
-                with open(tiers_file, "r", encoding="utf-8") as tf:
-                    for item in json.load(tf):
-                        if isinstance(item, dict) and "community_id" in item:
-                            existing_tiers_by_cid[item["community_id"]] = item
-            except Exception:
-                pass
-
-        targets = TargetResolver.qualify_and_resolve_targets(topology, config)
-
-        target_payloads = []
-        for i, target in enumerate(targets, start=1):
-            target_type = target["type"]
-            c_id = target["id"]
-            target_nodes = set(target["nodes"])
-
-            capped_triplets = TargetResolver.filter_and_cap_triplets(
-                target_nodes,
-                refined_triplets or [],
-                max_triplets_cap=max_triplets_cap,
-                config=config,
-            )
-
-            filename_suffix = f"community_{c_id}"
-            output_module_name = f"{i:02d}_{filename_suffix}.py"
-            rank_score = float(len(target_nodes))
-
-            payload_item = {
-                "target_index": i,
-                "target_type": target_type,
-                "target_id": c_id,
-                "merged_from": target.get("merged_from", [c_id]),
-                "output_module_name": output_module_name,
-                "rank_score": rank_score,
-                "nodes_count": len(target_nodes),
-                "nodes": sorted(list(target_nodes)),
-                "triplets_count": len(capped_triplets),
-                "triplets": capped_triplets,
-            }
-            if c_id in existing_tiers_by_cid:
-                payload_item["architectural_tiers"] = existing_tiers_by_cid[c_id]
-            target_payloads.append(payload_item)
-
-        audit_payload = {
-            "path_type": path_type,
-            "min_cluster_size": min_cluster_size,
-            "max_triplets_per_target": max_triplets_cap,
-            "targets_count": len(target_payloads),
-            "targets": target_payloads,
-        }
-
-        target_file = output_dir / "resolved_community_targets.json"
-        with open(target_file, "w", encoding="utf-8") as f:
-            json.dump(audit_payload, f, indent=2)
-
-        print(f"   [OK] Resolved Targets Saved: {target_file}")
-        return target_file
+from src.topology.resolver import TargetResolver
 
 
 # ============================================================================
-
 # STAGE 4 SYNTHESIS PIPELINE (Powered by PrismRunner)
 # ============================================================================
 
@@ -1757,8 +1486,8 @@ class SynthesisPipeline:
             self._ensure_engine_loaded("Phase 2: Targeted Semantic Merge")
             synthesis_cap = self._apply_context_window_cap()
             eff_merge_tokens = min(
-                MAX_NEW_TOKENS,
-                max(1024, int(synthesis_cap * 0.25)),
+                CONSOLIDATION_MAX_NEW_TOKENS,
+                max(1024, int(synthesis_cap * 0.35)),
             )
             merge_prompt = (
                 f"Consolidate the following overlapping Pydantic BaseModel classes into a SINGLE unified "

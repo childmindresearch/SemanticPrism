@@ -29,6 +29,15 @@ _SIBLING_PRISMRUNNER = REPO_ROOT.parent / "PrismRunner"
 if _SIBLING_PRISMRUNNER.exists() and str(_SIBLING_PRISMRUNNER) not in sys.path:
     sys.path.insert(0, str(_SIBLING_PRISMRUNNER))
 
+try:
+    from model_config import (
+        EMBEDDING_MODEL as _DEFAULT_EMBEDDING_MODEL,
+        MODEL_NAME as _DEFAULT_MODEL_NAME,
+    )
+except Exception:
+    _DEFAULT_MODEL_NAME = "Qwen/Qwen3.6-27B"
+    _DEFAULT_EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
+
 from prismrunner import (
     ContextBudget,
     PrismPipeline,
@@ -63,8 +72,8 @@ class RefinementPipeline:
         self,
         context: Optional[PipelineRunContext] = None,
         prism_pipeline: Optional[PrismPipeline] = None,
-        model_name: str = "Qwen/Qwen2.5-3B-Instruct",
-        embedding_model: str = "all-MiniLM-L6-v2",
+        model_name: str = _DEFAULT_MODEL_NAME,
+        embedding_model: str = _DEFAULT_EMBEDDING_MODEL,
         device: str = "auto",
         torch_dtype: str = "auto",
         load_in_4bit: bool = False,

@@ -9,11 +9,14 @@ from collections import defaultdict
 from datetime import datetime
 from enum import Enum
 import gc
+import hashlib
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -80,6 +83,11 @@ except ImportError:
 
     def clear_device_memory(*_: Any, **__: Any) -> None:  # type: ignore[misc]
         pass
+
+try:
+    from model_config import MODEL_NAME as _DEFAULT_MODEL_NAME
+except Exception:
+    _DEFAULT_MODEL_NAME = "Qwen/Qwen3.6-27B"
 
 from src.mapping.aggregator import DataAggregator
 from src.mapping.prompts import (
@@ -299,6 +307,16 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-\.]", "_", str(name))
 
 
+def _compute_schema_hash(schema_meta: SchemaMeta) -> str:
+    """Computes a deterministic 16-char hash of a schema class's field names and annotations."""
+    sig_items = sorted(
+        f"{fname}:{finfo.annotation!r}"
+        for fname, finfo in schema_meta.schema_cls.model_fields.items()
+    )
+    raw = f"{schema_meta.qualified_name}|" + "|".join(sig_items)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 class ResumeTracker:
     """
     High-throughput, thread-safe extraction progress tracker backed by an in-memory index
@@ -320,6 +338,7 @@ class ResumeTracker:
 
         self._lock = threading.Lock()
         self._completed_by_doc: Dict[str, Set[str]] = defaultdict(set)
+        self._completed_schema_hashes: Dict[Tuple[str, str], str] = {}
         self._populated_pairs: Set[Tuple[str, str]] = set()
         self._triage_done: Set[Tuple[str, int]] = set()
         self._chunk_done: Set[Tuple[str, str, int]] = set()
@@ -359,10 +378,17 @@ class ResumeTracker:
                     doc_id TEXT NOT NULL,
                     qualified_name TEXT NOT NULL,
                     is_populated INTEGER NOT NULL DEFAULT 0,
+                    schema_hash TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (doc_id, qualified_name)
                 );
                 """
             )
+            existing_cols = {
+                str(r[1]) for r in self._conn.execute("PRAGMA table_info(completed_doc_schemas)").fetchall()
+            }
+            if "schema_hash" not in existing_cols:
+                self._conn.execute("ALTER TABLE completed_doc_schemas ADD COLUMN schema_hash TEXT NOT NULL DEFAULT '';")
+
             if self.mode == "overwrite":
                 self._conn.execute("DELETE FROM triage_chunks;")
                 self._conn.execute("DELETE FROM schema_chunks;")
@@ -370,12 +396,13 @@ class ResumeTracker:
                 self._conn.commit()
             else:
                 self._conn.commit()
-                for d_id, q_name, is_pop in self._conn.execute(
-                    "SELECT doc_id, qualified_name, is_populated FROM completed_doc_schemas"
+                for d_id, q_name, is_pop, s_hash in self._conn.execute(
+                    "SELECT doc_id, qualified_name, is_populated, schema_hash FROM completed_doc_schemas"
                 ):
                     s_doc = str(d_id)
                     s_qn = str(q_name)
                     self._completed_by_doc[s_doc].add(s_qn)
+                    self._completed_schema_hashes[(s_doc, s_qn)] = str(s_hash or "")
                     if is_pop:
                         self._populated_pairs.add((s_doc, s_qn))
                 for d_id, c_idx in self._conn.execute("SELECT doc_id, chunk_idx FROM triage_chunks"):
@@ -573,8 +600,25 @@ class ResumeTracker:
             return False
         s_doc = str(doc_id)
         q_name = schema_meta.qualified_name
+        cur_hash = _compute_schema_hash(schema_meta)
         with self._lock:
             if q_name in self._completed_by_doc.get(s_doc, ()):
+                prev_hash = self._completed_schema_hashes.get((s_doc, q_name), "")
+                # Backward-compatible: empty prev_hash from older runs stays valid;
+                # non-empty mismatch invalidates stale schema chunks and re-extracts.
+                if prev_hash and prev_hash != cur_hash:
+                    self._completed_by_doc[s_doc].discard(q_name)
+                    self._completed_schema_hashes.pop((s_doc, q_name), None)
+                    self._populated_pairs.discard((s_doc, q_name))
+                    self._conn.execute(
+                        "DELETE FROM schema_chunks WHERE doc_id = ? AND qualified_name = ?",
+                        (s_doc, q_name),
+                    )
+                    self._conn.commit()
+                    stale_chunks = [k for k in self._chunk_done if k[0] == s_doc and k[1] == q_name]
+                    for ck in stale_chunks:
+                        self._chunk_done.discard(ck)
+                    return False
                 if (s_doc, q_name) in self._populated_pairs:
                     return self.get_output_file(doc_id, schema_meta).exists()
                 return True
@@ -592,13 +636,15 @@ class ResumeTracker:
         s_doc = str(doc_id)
         q_name = schema_meta.qualified_name
         pop_int = 1 if is_populated else 0
+        s_hash = _compute_schema_hash(schema_meta)
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO completed_doc_schemas (doc_id, qualified_name, is_populated) VALUES (?, ?, ?)",
-                (s_doc, q_name, pop_int),
+                "INSERT OR REPLACE INTO completed_doc_schemas (doc_id, qualified_name, is_populated, schema_hash) VALUES (?, ?, ?, ?)",
+                (s_doc, q_name, pop_int, s_hash),
             )
             self._conn.commit()
             self._completed_by_doc[s_doc].add(q_name)
+            self._completed_schema_hashes[(s_doc, q_name)] = s_hash
             if is_populated:
                 self._populated_pairs.add((s_doc, q_name))
             else:
@@ -809,6 +855,9 @@ def _validate_no_meta_or_disk_offload(prism_obj: Any, model_label: str) -> None:
                 )
 
 
+_HAS_CAUSAL_CONV1D: bool = importlib.util.find_spec("causal_conv1d") is not None
+
+
 def resolve_stage5_batch_size(
     requested_batch_size: Union[int, str],
     model: Any,
@@ -819,10 +868,9 @@ def resolve_stage5_batch_size(
     max_batch_size: int = 24,
 ) -> int:
     """
-    Computes an accurate integer `batch_size` from Grouped-Query Attention (GQA) KV-cache
-    architecture and live accelerator headroom when `requested_batch_size == 'auto'`.
-    Passing an explicit integer into `PrismPipeline.run()` bypasses PrismRunner's overly
-    conservative `model_bytes * 0.00003` heuristic and prevents permanent OOM ratchet-down.
+    Computes a safe integer `batch_size` from Grouped-Query Attention (GQA) KV-cache geometry,
+    SwiGLU MLP prefill workspace, hybrid linear-attention (`Qwen3.5`/`Qwen3.6` Gated DeltaNet)
+    float32 recurrent/conv state overhead, and live accelerator headroom when `requested_batch_size == 'auto'`.
     """
     if isinstance(requested_batch_size, int) and requested_batch_size > 0:
         return min(requested_batch_size, max(1, len(items))) if items else requested_batch_size
@@ -834,30 +882,58 @@ def resolve_stage5_batch_size(
     if not items:
         return 1
 
-    # Estimate 90th-percentile input text tokens across sample items
-    sample_step = max(1, len(items) // 96)
-    sample_items = items[::sample_step][:96]
-    text_tok_lens = sorted(max(32, estimate_tokens(str(it.get("text", "")))) for it in sample_items)
-    p90_text_toks = text_tok_lens[min(len(text_tok_lens) - 1, int(0.9 * len(text_tok_lens)))]
-    est_prompt_toks = sys_prompt_tokens + p90_text_toks + 96
+    # Scan all items in O(N) via char length (4 chars ~ 1 token) and use p95/max so padded tail batches fit cleanly
+    char_tok_lens = sorted(max(32, len(str(it.get("text", ""))) // 4) for it in items)
+    q_idx = len(char_tok_lens) - 1 if len(char_tok_lens) <= 32 else min(len(char_tok_lens) - 1, int(0.98 * len(char_tok_lens)))
+    tail_text_toks = char_tok_lens[q_idx]
+    est_prompt_toks = sys_prompt_tokens + tail_text_toks + 96
     est_total_toks = est_prompt_toks + max(64, max_new_tokens)
 
-    # Extract GQA KV-cache geometry from model.config (or nested text_config)
+    # Extract GQA + hybrid linear-attention geometry from model.config (or nested text_config)
     raw_cfg = getattr(model, "config", None)
     cfg = getattr(raw_cfg, "text_config", None) or raw_cfg
     num_layers = int(getattr(cfg, "num_hidden_layers", 48) or 48)
+    layer_types = getattr(cfg, "layer_types", None)
+    linear_layers = 0
+    if isinstance(layer_types, (list, tuple)) and layer_types:
+        linear_layers = sum(1 for lt in layer_types if "linear" in str(lt).lower())
+        kv_layers = max(1, len(layer_types) - linear_layers)
+    else:
+        kv_layers = max(1, num_layers)
+
     num_heads = int(getattr(cfg, "num_attention_heads", 32) or 32)
     num_kv_heads = int(getattr(cfg, "num_key_value_heads", None) or num_heads)
     hidden_size = int(getattr(cfg, "hidden_size", 5120) or 5120)
     head_dim = int(getattr(cfg, "head_dim", None) or max(64, hidden_size // max(1, num_heads)))
-    vocab_size = int(getattr(cfg, "vocab_size", 152064) or 152064)
+    inter_size = getattr(cfg, "intermediate_size", None)
+    moe_inter = getattr(cfg, "moe_intermediate_size", None)
+    experts_per_tok = getattr(cfg, "num_experts_per_tok", None)
+    if isinstance(moe_inter, int) and moe_inter > 0 and isinstance(experts_per_tok, int) and experts_per_tok > 0:
+        mlp_width = moe_inter * experts_per_tok
+    elif isinstance(inter_size, int) and inter_size > 0:
+        mlp_width = inter_size
+    else:
+        mlp_width = hidden_size * 3
     dtype_bytes = 2  # bf16 / fp16 KV-cache & activations
 
-    kv_bytes_per_tok = 2 * num_layers * num_kv_heads * head_dim * dtype_bytes
+    kv_bytes_per_tok = 2 * kv_layers * num_kv_heads * head_dim * dtype_bytes
     kv_seq_bytes = est_total_toks * kv_bytes_per_tok
-    # Transient prefill activation & logit projection workspace per sequence
-    prefill_work_bytes = int(est_prompt_toks * (hidden_size * 6 + vocab_size * 0.35) * dtype_bytes)
-    per_seq_bytes = max(64 * 1024 * 1024, kv_seq_bytes + prefill_work_bytes)
+
+    # Single-layer SwiGLU MLP + QKV/O prefill workspace
+    prefill_tok_bytes = (mlp_width * 3 + hidden_size * 4) * dtype_bytes
+    fixed_seq_state_bytes = 0
+    if linear_layers > 0:
+        v_heads = int(getattr(cfg, "linear_num_value_heads", None) or num_heads)
+        k_dim = int(getattr(cfg, "linear_key_head_dim", None) or head_dim)
+        v_dim = int(getattr(cfg, "linear_value_head_dim", None) or head_dim)
+        ssm_dtype = str(getattr(cfg, "mamba_ssm_dtype", "float32")).lower()
+        ssm_bytes = 4 if "32" in ssm_dtype else 2
+        fixed_seq_state_bytes = int(linear_layers * v_heads * k_dim * v_dim * ssm_bytes * 1.15)
+        ref_mult = 6 if _HAS_CAUSAL_CONV1D else 14
+        prefill_tok_bytes += v_heads * v_dim * 4 * ref_mult
+
+    prefill_work_bytes = int(est_prompt_toks * prefill_tok_bytes * 1.25)
+    per_seq_bytes = max(64 * 1024 * 1024, fixed_seq_state_bytes + kv_seq_bytes + prefill_work_bytes)
 
     dev_str = str(device or "").lower()
     try:
@@ -891,7 +967,7 @@ class SemanticPrismStage5Pipeline:
 
     def __init__(
         self,
-        model_name: str = "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        model_name: str = _DEFAULT_MODEL_NAME,
         device: str = "auto",
         torch_dtype: str = "auto",
         load_in_4bit: bool = False,
@@ -1487,6 +1563,12 @@ class SemanticPrismStage5Pipeline:
              write `<doc_id>__<module>__<Class>.json`.
         """
         # Step 1: Filter already-completed (doc_id, schema) pairs before loading the LLM
+        if self.resume_mode == "overwrite":
+            for doc in documents:
+                doc_dir = self.tracker.get_doc_dir(str(doc["id"]))
+                if doc_dir.exists():
+                    shutil.rmtree(doc_dir, ignore_errors=True)
+
         pending_docs: List[Tuple[str, str, List[SchemaMeta]]] = []
         skipped_doc_schemas = 0
         for doc in documents:
@@ -2042,6 +2124,7 @@ class SemanticPrismStage5Pipeline:
             logger.warning(f"Could not load source documents for aggregation ({e}); proceeding without source_text.")
             documents = []
 
+        target_schemas: List[SchemaMeta] = []
         if not skip_extraction:
             try:
                 target_schemas = self.resolve_target_schemas()
@@ -2075,6 +2158,16 @@ class SemanticPrismStage5Pipeline:
 
         agg_summary: Dict[str, Any] = {}
         if not skip_aggregation and not dry_run:
+            allowed_docs: Optional[Set[str]] = (
+                {sanitize_filename(str(d["id"])) for d in documents} | {str(d["id"]) for d in documents}
+                if documents
+                else None
+            )
+            allowed_sch: Optional[Set[Tuple[str, str]]] = (
+                {(s.module_name, s.name) for s in target_schemas}
+                if target_schemas
+                else None
+            )
             aggregator = DataAggregator(
                 extracts_dir=self.extracts_dir,
                 tables_dir=self.tables_dir,
@@ -2089,6 +2182,8 @@ class SemanticPrismStage5Pipeline:
                 drop_empty_records=self.drop_empty_records,
                 drop_empty_tables=self.drop_empty_tables,
                 print_checkpoints=self.print_checkpoints,
+                allowed_doc_ids=allowed_docs,
+                allowed_schemas=allowed_sch,
             )
             agg_summary = aggregator.run(source_texts=source_texts)
 
