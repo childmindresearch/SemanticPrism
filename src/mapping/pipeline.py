@@ -763,8 +763,47 @@ def _canonical_key(item: Any) -> str:
     if isinstance(item, (dict, list)):
         return json.dumps(item, sort_keys=True, cls=SafeJSONEncoder)
     if isinstance(item, Enum):
-        return str(item.value)
-    return str(item)
+        return f"enum:{item.value}"
+    if isinstance(item, str):
+        return f"str:{' '.join(item.split()).lower()}"
+    return f"{type(item).__name__}:{item}"
+
+
+def _norm_scalar_for_overlap(val: Any) -> Any:
+    if isinstance(val, Enum):
+        val = val.value
+    if isinstance(val, str):
+        return " ".join(val.split()).lower()
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return val
+
+
+def _models_are_overlap_compatible(a: BaseModel, b: BaseModel) -> bool:
+    """
+    Returns True if `a` and `b` are instances of the same BaseModel class that share at least
+    one non-empty scalar anchor attribute and have ZERO conflicting scalar or nested BaseModel
+    fields (identifying chunk-overlap partial vs. full extractions of the same entity).
+    """
+    if type(a) is not type(b):
+        return False
+    shared_scalar_anchors = 0
+    for f_name in type(a).model_fields:
+        va = getattr(a, f_name, None)
+        vb = getattr(b, f_name, None)
+        if _is_empty_value(va) or _is_empty_value(vb):
+            continue
+        if isinstance(va, list) or isinstance(vb, list) or isinstance(va, dict) or isinstance(vb, dict):
+            continue
+        if isinstance(va, BaseModel) and isinstance(vb, BaseModel):
+            if not _models_are_overlap_compatible(va, vb):
+                return False
+            shared_scalar_anchors += 1
+            continue
+        if _norm_scalar_for_overlap(va) != _norm_scalar_for_overlap(vb):
+            return False
+        shared_scalar_anchors += 1
+    return shared_scalar_anchors >= 1
 
 
 def merge_pydantic_instances(
@@ -802,7 +841,7 @@ def merge_pydantic_instances(
 
         first_val = field_values[0]
 
-        # Case 1: List fields -> concatenate & deduplicate preserving order
+        # Case 1: List fields -> concatenate & deduplicate preserving order (with overlap subsumption for List[BaseModel])
         if isinstance(first_val, list):
             combined_list: List[Any] = []
             seen_keys: Set[str] = set()
@@ -812,10 +851,25 @@ def merge_pydantic_instances(
                 for item in val_list:
                     if _is_empty_value(item):
                         continue
-                    key = _canonical_key(item)
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        combined_list.append(item)
+                    if isinstance(item, BaseModel):
+                        merged_into_existing = False
+                        for idx_existing, existing_item in enumerate(combined_list):
+                            if isinstance(existing_item, BaseModel) and _models_are_overlap_compatible(existing_item, item):
+                                merged_pair = merge_pydantic_instances([existing_item, item], type(existing_item))
+                                if merged_pair is not None:
+                                    combined_list[idx_existing] = merged_pair
+                                    merged_into_existing = True
+                                    break
+                        if not merged_into_existing:
+                            key = _canonical_key(item)
+                            if key not in seen_keys:
+                                seen_keys.add(key)
+                                combined_list.append(item)
+                    else:
+                        key = _canonical_key(item)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            combined_list.append(item)
             merged_data[field_name] = combined_list
 
         # Case 2: Dict fields -> merge keys in order
@@ -2251,41 +2305,45 @@ class SemanticPrismStage5Pipeline:
                 documents = []
 
             target_schemas: List[SchemaMeta] = []
-            if not skip_extraction:
-                try:
-                    target_schemas = self.resolve_target_schemas()
-                except (FileNotFoundError, ValueError) as e:
-                    if dry_run:
-                        self._log(
-                            "Phase 1: Schema Discovery (Dry Run)",
-                            f"Schema path '{self.schema_path}' not yet generated ({e}); dry-run verified pipeline & corpus setup.",
-                        )
-                        target_schemas = []
-                    else:
-                        raise
+            try:
+                target_schemas = self.resolve_target_schemas()
+            except (FileNotFoundError, ValueError) as e:
+                if dry_run or skip_extraction:
+                    self._log(
+                        "Phase 1: Schema Discovery",
+                        f"Schema path '{self.schema_path}' not loaded ({e}); continuing with available runtime metadata.",
+                    )
+                    target_schemas = []
+                else:
+                    raise
 
-                if target_schemas:
-                    try:
-                        self.run_extraction(
-                            documents=documents,
-                            target_schemas=target_schemas,
-                            dry_run=dry_run,
-                        )
-                    finally:
-                        if self.manage_vram and (
-                            getattr(self.prism, "engine", None) is not None
-                            or getattr(self.prism, "model", None) is not None
-                        ):
-                            self.prism.engine = None
-                            self.prism.model = None
-                            self.prism.tokenizer = None
-                            clear_device_memory()
-                            self._log("VRAM Management", "Unloaded LLM and cleared device memory.")
+            if not skip_extraction and target_schemas:
+                try:
+                    self.run_extraction(
+                        documents=documents,
+                        target_schemas=target_schemas,
+                        dry_run=dry_run,
+                    )
+                finally:
+                    if self.manage_vram and (
+                        getattr(self.prism, "engine", None) is not None
+                        or getattr(self.prism, "model", None) is not None
+                    ):
+                        self.prism.engine = None
+                        self.prism.model = None
+                        self.prism.tokenizer = None
+                        clear_device_memory()
+                        self._log("VRAM Management", "Unloaded LLM and cleared device memory.")
 
             agg_summary: Dict[str, Any] = {}
             if not skip_aggregation and not dry_run:
                 allowed_docs: Optional[Set[str]] = (
                     {sanitize_filename(str(d["id"])) for d in documents} | {str(d["id"]) for d in documents}
+                    if documents
+                    else None
+                )
+                cohort_doc_ids: Optional[List[str]] = (
+                    [str(d["id"]) for d in documents]
                     if documents
                     else None
                 )
@@ -2310,6 +2368,9 @@ class SemanticPrismStage5Pipeline:
                     print_checkpoints=self.print_checkpoints,
                     allowed_doc_ids=allowed_docs,
                     allowed_schemas=allowed_sch,
+                    schemas=target_schemas or None,
+                    cohort_doc_ids=cohort_doc_ids,
+                    state_db_path=self.tracker.db_path,
                 )
                 agg_summary = aggregator.run(source_texts=source_texts)
 

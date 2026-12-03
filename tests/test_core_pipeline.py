@@ -23,6 +23,9 @@ from src.mapping import (
     TriageResult,
     build_consolidated_wide_table,
     chunk_text,
+    get_top_level_schemas,
+    load_schemas,
+    merge_pydantic_instances,
     resolve_stage5_batch_size,
 )
 from src.synthesis.sanitizers import (
@@ -1183,6 +1186,307 @@ class TestStage5ProcessRestartAndChunkOrderResume(unittest.TestCase):
             ).fetchone()[0]
             conn.close()
             self.assertEqual(remaining, 0)
+
+
+class TestStage5SchemaDrivenRelationalProjection(unittest.TestCase):
+    def test_cardinality_coercion_and_overlap_child_dedup(self) -> None:
+        """
+        Verifies upstream single-item <-> list coercion across str, int, bool, Enum, and
+        ChildModel fields, plus chunk-overlap subsumption merging on List[ChildModel].
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            schema_file = Path(tmp) / "clinical_rx.py"
+            schema_file.write_text(
+                "from enum import Enum\n"
+                "from typing import List, Optional\n"
+                "from pydantic import BaseModel, Field\n\n"
+                "class RouteEnum(str, Enum):\n"
+                "    ORAL = 'Oral'\n"
+                "    IV = 'IV'\n"
+                "    OTHER = 'Other'\n\n"
+                "class VitalsBlock(BaseModel):\n"
+                "    '''1:1 nested vitals.'''\n"
+                "    heart_rate: Optional[int] = Field(default=None, description='BPM')\n\n"
+                "class MedicationItem(BaseModel):\n"
+                "    '''Single medication entry.'''\n"
+                "    drug_name: Optional[str] = Field(default=None, description='Drug name')\n"
+                "    dose_mg: Optional[float] = Field(default=None, description='Dose in mg')\n"
+                "    route: Optional[RouteEnum] = Field(default=None, description='Route')\n"
+                "    frequency: Optional[str] = Field(default=None, description='Schedule')\n\n"
+                "class ClinicalRxPanel(BaseModel):\n"
+                "    '''Top-level clinical panel.'''\n"
+                "    patient_age: Optional[int] = Field(default=None, description='Age in years')\n"
+                "    adherent: Optional[bool] = Field(default=None, description='Adherence flag')\n"
+                "    chief_complaint: Optional[str] = Field(default=None, description='Primary complaint')\n"
+                "    vitals: Optional[VitalsBlock] = Field(default=None, description='Vitals')\n"
+                "    triggers: Optional[List[str]] = Field(default=None, description='Reported triggers')\n"
+                "    medications: Optional[List[MedicationItem]] = Field(default=None, description='Medications')\n",
+                encoding="utf-8",
+            )
+
+            metas = {m.name: m for m in load_schemas(schema_file)}
+            panel_cls = metas["ClinicalRxPanel"].schema_cls
+            med_cls = metas["MedicationItem"].schema_cls
+
+            # Singleton emitted for List[str] & List[ChildModel]; [scalar] emitted for scalar/1:1 fields; numeric string & null-like string
+            coerced = panel_cls.model_validate(
+                {
+                    "patient_age": ["42"],
+                    "adherent": ["yes"],
+                    "chief_complaint": "N/A",
+                    "vitals": [{"heart_rate": "78"}],
+                    "triggers": "sleep deprivation",
+                    "medications": {"drug_name": "Sertraline", "dose_mg": "50", "route": "oral"},
+                }
+            )
+            self.assertEqual(coerced.patient_age, 42)
+            self.assertIs(coerced.adherent, True)
+            self.assertIsNone(coerced.chief_complaint)
+            self.assertEqual(coerced.vitals.heart_rate, 78)
+            self.assertEqual(coerced.triggers, ["sleep deprivation"])
+            self.assertEqual(len(coerced.medications), 1)
+            self.assertEqual(coerced.medications[0].route.value, "Oral")
+
+            # Overlap subsumption: chunk 0 has partial Sertraline 50mg; chunk 1 overlap has Sertraline 50mg daily + distinct Melatonin 3mg
+            c0 = panel_cls(
+                triggers=["Academic Stress"],
+                medications=[med_cls(drug_name="Sertraline", dose_mg=50.0)],
+            )
+            c1 = panel_cls(
+                triggers=["academic stress", "Insomnia"],
+                medications=[
+                    med_cls(drug_name="sertraline", dose_mg=50.0, route="Oral", frequency="daily"),
+                    med_cls(drug_name="Melatonin", dose_mg=3.0, route="Oral"),
+                ],
+            )
+            merged = merge_pydantic_instances([c0, c1], panel_cls)
+            self.assertEqual(merged.triggers, ["Academic Stress", "Insomnia"])
+            self.assertEqual(len(merged.medications), 2)
+            self.assertEqual(merged.medications[0].drug_name, "Sertraline")
+            self.assertEqual(merged.medications[0].frequency, "daily")
+            self.assertEqual(merged.medications[1].drug_name, "Melatonin")
+
+    def test_schema_driven_relational_hierarchy_wide_types_fk_views_and_dictionary(self) -> None:
+        """
+        End-to-end verification of:
+          1. Full cohort in `documents` & `consolidated_wide` vs populated-only per-schema tables.
+          2. Exact original `source_id` preservation (spaces, slashes, parentheses, `__`).
+          3. Unpopulated schema fields retained in exact schema order.
+          4. 1:1 inline flattening, 1:N field-named scalar lists, and 1:N:M grandchild normalization.
+          5. SQLite PRIMARY KEY + FOREIGN KEY integrity (`PRAGMA foreign_key_check`), `v_<Schema>` views,
+             `schema_catalog`, `column_dictionary`, and `data_dictionary.csv`.
+          6. Type-invariant `consolidated_wide` (`List[Enum]` `1/0/NULL` indicators, `__min`/`__max`/`__mean`,
+             `__any`) and true nullable Parquet `boolean`/`Int64`/`Float64` dtypes.
+        """
+        import pandas as pd
+        import sqlite3
+        from src.mapping import DataAggregator, ResumeTracker, get_top_level_schemas, load_schemas
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schema_file = root / "master_ontology.py"
+            schema_file.write_text(
+                "from enum import Enum\n"
+                "from typing import List, Optional\n"
+                "from pydantic import BaseModel, Field\n\n"
+                "class DiagnosisCategory(str, Enum):\n"
+                "    ADHD = 'ADHD'\n"
+                "    ANXIETY = 'Generalized Anxiety'\n"
+                "    OTHER = 'Other'\n\n"
+                "class SeverityLevel(str, Enum):\n"
+                "    MILD = 'Mild'\n"
+                "    SEVERE = 'Severe'\n"
+                "    OTHER = 'Other'\n\n"
+                "class VitalSigns(BaseModel):\n"
+                "    '''1:1 vital signs block.'''\n"
+                "    systolic_bp: Optional[int] = Field(default=None, description='Systolic BP mmHg')\n"
+                "    diastolic_bp: Optional[int] = Field(default=None, description='Diastolic BP mmHg')\n\n"
+                "class AdverseEvent(BaseModel):\n"
+                "    '''Repeated adverse event child model with nested 1:N:M interventions list.'''\n"
+                "    event_name: Optional[str] = Field(default=None, description='Adverse event label')\n"
+                "    severity: Optional[SeverityLevel] = Field(default=None, description='Event severity')\n"
+                "    treatment_related: Optional[bool] = Field(default=None, description='Drug causality')\n"
+                "    onset_day: Optional[int] = Field(default=None, description='Day of onset')\n"
+                "    interventions: Optional[List[str]] = Field(default=None, description='Actions taken')\n\n"
+                "class ClinicalEncounter(BaseModel):\n"
+                "    '''Comprehensive clinical encounter domain schema.'''\n"
+                "    followup_needed: Optional[bool] = Field(default=None, description='Follow-up required')\n"
+                "    unmentioned_biomarker: Optional[float] = Field(default=None, description='Never populated field')\n"
+                "    vitals: Optional[VitalSigns] = Field(default=None, description='Baseline vitals')\n"
+                "    diagnoses: Optional[List[DiagnosisCategory]] = Field(default=None, description='Confirmed diagnoses')\n"
+                "    adverse_events: Optional[List[AdverseEvent]] = Field(default=None, description='Observed adverse events')\n",
+                encoding="utf-8",
+            )
+
+            top_schemas = get_top_level_schemas(load_schemas(schema_file))
+            self.assertEqual(len(top_schemas), 1)
+            enc_meta = top_schemas[0]
+
+            ext_dir = root / "05_extraction" / "extracts"
+            tbl_dir = root / "05_extraction" / "aggregated_tables"
+            tracker = ResumeTracker(ext_dir, mode="skip")
+
+            # Complex document IDs with slashes, parentheses, spaces, and double underscores + 1 healthy control doc
+            doc_complex_1 = "Subject 01 / Visit (Baseline)__ArmA"
+            doc_complex_2 = "Subject 02 / Follow-Up"
+            doc_control_3 = "Subject 03 (Healthy Control)"
+
+            tracker.save_extraction(
+                doc_complex_1,
+                enc_meta,
+                {
+                    "followup_needed": True,
+                    "vitals": {"systolic_bp": 122},
+                    "diagnoses": ["ADHD", "Generalized Anxiety"],
+                    "adverse_events": [
+                        {
+                            "event_name": "Insomnia",
+                            "severity": "Mild",
+                            "treatment_related": True,
+                            "onset_day": 4,
+                            "interventions": ["melatonin", "dose timing shift"],
+                        },
+                        {
+                            "event_name": "Headache",
+                            "severity": "Severe",
+                            "treatment_related": False,
+                            "onset_day": 10,
+                            "interventions": ["acetaminophen"],
+                        },
+                    ],
+                },
+            )
+            tracker.save_extraction(
+                doc_complex_2,
+                enc_meta,
+                {
+                    "followup_needed": False,
+                    "adverse_events": [
+                        {
+                            "event_name": "Nausea",
+                            "severity": "Mild",
+                            "treatment_related": False,
+                            "onset_day": 2,
+                        }
+                    ],
+                },
+            )
+            tracker.save_extraction(doc_control_3, enc_meta, [])
+            tracker.close()
+
+            source_texts = {
+                doc_complex_1: "Baseline clinical note with nine words for word count.",
+                doc_complex_2: "Follow up clinical note.",
+                doc_control_3: "Unremarkable healthy control visit.",
+            }
+
+            agg = DataAggregator(
+                extracts_dir=ext_dir,
+                tables_dir=tbl_dir,
+                schemas=top_schemas,
+                cohort_doc_ids=[doc_complex_1, doc_complex_2, doc_control_3],
+                state_db_path=ext_dir.parent / "extraction_state.db",
+                print_checkpoints=False,
+            )
+            stats = agg.run(source_texts=source_texts)
+
+            # 1. Verify clean root vs subfolder layout
+            self.assertTrue((tbl_dir / "aggregated_data.db").is_file())
+            self.assertTrue((tbl_dir / "consolidated_wide.csv").is_file())
+            self.assertTrue((tbl_dir / "consolidated_wide.parquet").is_file())
+            self.assertTrue((tbl_dir / "data_dictionary.csv").is_file())
+            self.assertTrue((tbl_dir / "relational_csv" / "documents.csv").is_file())
+            self.assertTrue((tbl_dir / "relational_csv" / "ClinicalEncounter.csv").is_file())
+            self.assertTrue((tbl_dir / "relational_csv" / "ClinicalEncounter__diagnoses.csv").is_file())
+            self.assertTrue((tbl_dir / "relational_csv" / "ClinicalEncounter__adverse_events.csv").is_file())
+            self.assertTrue(
+                (tbl_dir / "relational_csv" / "ClinicalEncounter__adverse_events__interventions.csv").is_file()
+            )
+            self.assertTrue((tbl_dir / "relational_parquet" / "ClinicalEncounter.parquet").is_file())
+
+            # 2. Verify full cohort (3 rows) in `documents` & `consolidated_wide`, populated-only (2 rows) in `ClinicalEncounter`
+            self.assertEqual(stats["wide_rows"], 3)
+            df_wide = pd.read_parquet(tbl_dir / "consolidated_wide.parquet")
+            self.assertEqual(list(df_wide["source_id"]), [doc_complex_1, doc_complex_2, doc_control_3])
+            self.assertEqual(list(df_wide["has_extracted_data"]), [True, True, False])
+
+            # 3. Verify nullable Parquet dtypes (booleans stay boolean, NEVER degraded to 'True'/'False' strings!)
+            self.assertEqual(str(df_wide["ClinicalEncounter__followup_needed"].dtype), "boolean")
+            self.assertIs(bool(df_wide.loc[0, "ClinicalEncounter__followup_needed"]), True)
+            self.assertIs(bool(df_wide.loc[1, "ClinicalEncounter__followup_needed"]), False)
+            self.assertTrue(pd.isna(df_wide.loc[2, "ClinicalEncounter__followup_needed"]))
+
+            # Unmentioned schema field is STILL present in exact schema order with Float64 dtype
+            self.assertIn("ClinicalEncounter__unmentioned_biomarker", df_wide.columns)
+            self.assertEqual(str(df_wide["ClinicalEncounter__unmentioned_biomarker"].dtype), "Float64")
+            self.assertIn("ClinicalEncounter__vitals__diastolic_bp", df_wide.columns)
+
+            # 4. Verify tri-state (1 / 0 / <NA>) List[Enum] indicator columns & type-invariant child rollups
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__diagnoses"], "ADHD; Generalized Anxiety")
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__diagnoses__has_adhd"], 1)
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__diagnoses__has_other"], 0)
+            self.assertTrue(pd.isna(df_wide.loc[1, "ClinicalEncounter__diagnoses__has_adhd"]))
+            self.assertTrue(pd.isna(df_wide.loc[2, "ClinicalEncounter__diagnoses__has_adhd"]))
+
+            # Child numeric & boolean rollups stay numeric/boolean across 2-event doc_1 and 1-event doc_2
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__adverse_events__onset_day__min"], 4.0)
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__adverse_events__onset_day__max"], 10.0)
+            self.assertEqual(df_wide.loc[0, "ClinicalEncounter__adverse_events__onset_day__mean"], 7.0)
+            self.assertEqual(df_wide.loc[1, "ClinicalEncounter__adverse_events__onset_day__min"], 2.0)
+            self.assertIs(bool(df_wide.loc[0, "ClinicalEncounter__adverse_events__treatment_related__any"]), True)
+            self.assertIs(bool(df_wide.loc[1, "ClinicalEncounter__adverse_events__treatment_related__any"]), False)
+            self.assertTrue(pd.isna(df_wide.loc[2, "ClinicalEncounter__adverse_events__treatment_related__any"]))
+
+            # 5. Verify SQLite PK/FK integrity, field-named child column, 1:N:M grandchild join, and v_ClinicalEncounter view
+            with sqlite3.connect(tbl_dir / "aggregated_data.db") as conn:
+                conn.execute("PRAGMA foreign_keys = ON;")
+                fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+                self.assertEqual(fk_violations, [])
+
+                enc_rows = conn.execute("SELECT source_id, diagnoses__count, adverse_events__count FROM ClinicalEncounter ORDER BY rowid").fetchall()
+                self.assertEqual(enc_rows, [(doc_complex_1, 2, 2), (doc_complex_2, 0, 1)])
+
+                # Scalar list column is named `diagnoses` (NOT generic `value`)
+                diag_cols = [r[1] for r in conn.execute("PRAGMA table_info(ClinicalEncounter__diagnoses)").fetchall()]
+                self.assertEqual(diag_cols, ["source_id", "item_index", "diagnoses"])
+
+                # Grandchild 1:N:M join query works cleanly without JSON parsing
+                joined_iv = conn.execute(
+                    """
+                    SELECT ae.event_name, iv.interventions
+                    FROM ClinicalEncounter__adverse_events ae
+                    JOIN ClinicalEncounter__adverse_events__interventions iv
+                      ON iv.source_id = ae.source_id AND iv.parent_item_index = ae.item_index
+                    WHERE ae.source_id = ?
+                    ORDER BY ae.item_index, iv.item_index
+                    """,
+                    (doc_complex_1,),
+                ).fetchall()
+                self.assertEqual(
+                    joined_iv,
+                    [("Insomnia", "melatonin"), ("Insomnia", "dose timing shift"), ("Headache", "acetaminophen")],
+                )
+
+                # Pre-built SQLite summary view `v_ClinicalEncounter` preserves exact parent row count (no Cartesian fan-out)
+                view_rows = conn.execute(
+                    "SELECT source_id, diagnoses__items, adverse_events__items FROM v_ClinicalEncounter"
+                ).fetchall()
+                self.assertEqual(len(view_rows), 2)
+                self.assertEqual(view_rows[0], (doc_complex_1, "ADHD; Generalized Anxiety", "Insomnia; Headache"))
+
+                # Self-documenting metadata tables exist and capture descriptions & Enum choices
+                enum_doc_row = conn.execute(
+                    "SELECT allowed_enum_values, description FROM column_dictionary "
+                    "WHERE table_name = 'ClinicalEncounter__diagnoses' AND column_name = 'diagnoses'"
+                ).fetchone()
+                self.assertIn("ADHD; Generalized Anxiety; Other", enum_doc_row[0])
+                self.assertEqual(enum_doc_row[1], "Confirmed diagnoses")
+
+            # 6. Verify master pipeline summary discovers `relational_csv/` and `data_dictionary.csv`
+            summary_txt, summary_json = generate_pipeline_summary(outputs_dir=root, total_duration=3.0)
+            self.assertEqual(summary_json["stage_5_mapping"]["relational_csv_tables_count"], 5)
+            self.assertTrue(summary_json["stage_5_mapping"]["data_dictionary_csv"])
+            self.assertIn("5 relational CSV tables generated", summary_txt)
 
 
 if __name__ == "__main__":

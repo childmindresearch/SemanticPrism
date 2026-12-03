@@ -105,7 +105,7 @@ def extract_referenced_models(annotation: Any) -> Set[Type[BaseModel]]:
 
 
 _NULL_LIKE_ENUM_STRINGS: Set[str] = {
-    "", "null", "none", "n/a", "na", "nil", "unspecified", "not_applicable", "not_mentioned",
+    "", "null", "none", "n/a", "n_a", "na", "nil", "unspecified", "not_applicable", "not_mentioned",
 }
 
 
@@ -191,18 +191,50 @@ def _coerce_single_bool_value(raw_val: Any) -> Any:
     return raw_val
 
 
+def _coerce_single_numeric_value(raw_val: Any, target_type: Type[Any]) -> Any:
+    """Coerces clean numeric strings (e.g. '42', '1,200', '36.8') to int/float and maps null-like strings to None."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None if isinstance(raw_val, bool) else raw_val
+    if target_type is int and isinstance(raw_val, int):
+        return raw_val
+    if target_type is float and isinstance(raw_val, (int, float)):
+        return float(raw_val)
+    if target_type is int and isinstance(raw_val, float):
+        return int(raw_val) if raw_val.is_integer() else raw_val
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s or _norm_enum_slug(s) in _NULL_LIKE_ENUM_STRINGS or _norm_enum_slug(s) in {"unknown", "unclear"}:
+            return None
+        cleaned = s.replace(",", "")
+        try:
+            if target_type is int:
+                f_val = float(cleaned)
+                if f_val.is_integer():
+                    return int(f_val)
+            elif target_type is float:
+                return float(cleaned)
+        except Exception:
+            return raw_val
+    return raw_val
+
+
 def _coerce_value_for_annotation(raw_val: Any, annotation: Any) -> Any:
-    """Recursively coerces raw dict/list/scalar values for annotations containing Enum or bool types."""
-    if raw_val is None or annotation is None:
+    """
+    Recursively coerces raw dict/list/scalar LLM values to match target schema cardinality and types:
+      - Wraps singleton values into `[val]` when target annotation is `List[T]` and strips null/empty elements.
+      - Unwraps `[val]` into scalar/1:1 sub-model when target annotation is non-list `T`.
+      - Normalizes `Enum`, `bool`, `int`, `float`, null-like strings, and nested `BaseModel` values.
+    """
+    if raw_val is None or annotation is None or annotation is Any:
         return raw_val
 
-    if annotation is bool:
-        return _coerce_single_bool_value(raw_val)
-
-    if inspect.isclass(annotation) and issubclass(annotation, Enum):
-        return _coerce_single_enum_value(raw_val, annotation)
-
     origin = get_origin(annotation)
+    if origin is Annotated:
+        ann_args = get_args(annotation)
+        if ann_args:
+            return _coerce_value_for_annotation(raw_val, ann_args[0])
+        return raw_val
+
     if origin is Union:
         non_none_args = [a for a in get_args(annotation) if a is not type(None)]
         if len(non_none_args) == 1:
@@ -214,31 +246,75 @@ def _coerce_value_for_annotation(raw_val: Any, annotation: Any) -> Any:
                     return coerced
         return raw_val
 
-    if origin in (list, List, set, Set, tuple, Tuple):
+    # Target is a List / Set / Tuple container
+    if origin in (list, List, set, Set, tuple, Tuple, Sequence, Iterable):
         args = get_args(annotation)
-        inner_ann = args[0] if args else None
-        if inner_ann is None:
-            return raw_val
-        # Check if inner_ann is or contains an Enum
-        inner_origin = get_origin(inner_ann)
-        inner_enum: Optional[Type[Enum]] = None
-        if inspect.isclass(inner_ann) and issubclass(inner_ann, Enum):
-            inner_enum = inner_ann
-        elif inner_origin is Union:
-            for a in get_args(inner_ann):
-                if inspect.isclass(a) and issubclass(a, Enum):
-                    inner_enum = a
-                    break
-        if inner_enum is not None:
-            items = raw_val if isinstance(raw_val, (list, tuple, set)) else [raw_val]
-            coerced_list: List[Any] = []
-            seen_vals: Set[Any] = set()
-            for item in items:
-                c_item = _coerce_single_enum_value(item, inner_enum)
-                if c_item is not None and c_item not in seen_vals:
-                    seen_vals.add(c_item)
-                    coerced_list.append(c_item)
-            return coerced_list
+        inner_ann = args[0] if args else Any
+        raw_items = list(raw_val) if isinstance(raw_val, (list, tuple, set)) else [raw_val]
+        coerced_list: List[Any] = []
+        seen_scalar_keys: Set[str] = set()
+        for item in raw_items:
+            if item is None or item == "" or item == {} or item == []:
+                continue
+            if isinstance(item, str) and _norm_enum_slug(item) in _NULL_LIKE_ENUM_STRINGS:
+                continue
+            c_item = _coerce_value_for_annotation(item, inner_ann)
+            if c_item is None or c_item == "" or c_item == {} or c_item == []:
+                continue
+            if isinstance(c_item, (str, int, float, bool, Enum)):
+                dedup_k = (
+                    f"str:{' '.join(c_item.split()).lower()}"
+                    if isinstance(c_item, str)
+                    else f"{type(c_item).__name__}:{c_item}"
+                )
+                if dedup_k in seen_scalar_keys:
+                    continue
+                seen_scalar_keys.add(dedup_k)
+            coerced_list.append(c_item)
+        return coerced_list if coerced_list else None
+
+    # Target is a single-item type (scalar, Enum, or 1:1 nested BaseModel), NOT a list
+    if isinstance(raw_val, (list, tuple, set)):
+        seq_items = [
+            x for x in raw_val
+            if x is not None and x != "" and x != {} and x != []
+            and not (isinstance(x, str) and _norm_enum_slug(x) in _NULL_LIKE_ENUM_STRINGS)
+        ]
+        if not seq_items:
+            return None
+        if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+            return _validate_single_subschema_safely(seq_items, annotation)
+        if annotation is str:
+            str_parts: List[str] = []
+            seen_lower: Set[str] = set()
+            for x in seq_items:
+                sx = str(x).strip()
+                if sx and _norm_enum_slug(sx) not in _NULL_LIKE_ENUM_STRINGS:
+                    k_low = " ".join(sx.split()).lower()
+                    if k_low not in seen_lower:
+                        seen_lower.add(k_low)
+                        str_parts.append(sx)
+            if not str_parts:
+                return None
+            return str_parts[0] if len(str_parts) == 1 else "; ".join(str_parts)
+        return _coerce_value_for_annotation(seq_items[0], annotation)
+
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped or _norm_enum_slug(stripped) in _NULL_LIKE_ENUM_STRINGS:
+            return None
+
+    if annotation is bool:
+        return _coerce_single_bool_value(raw_val)
+
+    if annotation in (int, float):
+        return _coerce_single_numeric_value(raw_val, annotation)
+
+    if inspect.isclass(annotation) and issubclass(annotation, Enum):
+        return _coerce_single_enum_value(raw_val, annotation)
+
+    if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+        return _validate_single_subschema_safely(raw_val, annotation)
 
     return raw_val
 

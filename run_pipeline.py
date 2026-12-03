@@ -329,12 +329,21 @@ def generate_pipeline_summary(
                 s5_populated_extractions += 1
 
     s5_csv_tables: List[str] = []
+    s5_rel_parquet_tables: List[str] = []
+    s5_data_dict_exists = False
     s5_wide_csv_exists = False
     s5_wide_parquet_exists = False
     s5_sqlite_exists = False
     s5_wide_rows = 0
     s5_wide_cols = 0
     if s5_tables_dir.exists():
+        rel_csv_dir = s5_tables_dir / "relational_csv"
+        rel_pq_dir = s5_tables_dir / "relational_parquet"
+        if rel_csv_dir.is_dir():
+            s5_csv_tables = [f.name for f in sorted(rel_csv_dir.glob("*.csv"))]
+        if rel_pq_dir.is_dir():
+            s5_rel_parquet_tables = [f.name for f in sorted(rel_pq_dir.glob("*.parquet"))]
+
         for csv_f in sorted(s5_tables_dir.glob("*.csv")):
             if csv_f.name == "consolidated_wide.csv":
                 s5_wide_csv_exists = True
@@ -347,7 +356,10 @@ def generate_pipeline_summary(
                             s5_wide_rows = sum(1 for _ in reader)
                 except Exception:
                     pass
-            else:
+            elif csv_f.name == "data_dictionary.csv":
+                s5_data_dict_exists = True
+            elif not rel_csv_dir.is_dir():
+                # Fallback for legacy flat-directory outputs
                 s5_csv_tables.append(csv_f.name)
         s5_wide_parquet_exists = (s5_tables_dir / "consolidated_wide.parquet").exists()
         s5_sqlite_exists = (s5_tables_dir / "aggregated_data.db").exists()
@@ -447,6 +459,8 @@ def generate_pipeline_summary(
             "populated_schema_extractions": s5_populated_extractions,
             "relational_csv_tables_count": len(s5_csv_tables),
             "relational_csv_tables": s5_csv_tables,
+            "relational_parquet_tables_count": len(s5_rel_parquet_tables),
+            "data_dictionary_csv": s5_data_dict_exists,
             "consolidated_wide_csv": s5_wide_csv_exists,
             "consolidated_wide_parquet": s5_wide_parquet_exists,
             "consolidated_wide_rows": s5_wide_rows,
@@ -554,7 +568,10 @@ def generate_pipeline_summary(
     lines.append(
         f"  - {s5_populated_extractions}/{s5_total_extractions} populated (document, schema) extraction files"
     )
-    lines.append(f"  - {len(s5_csv_tables)} relational CSV tables generated")
+    lines.append(
+        f"  - {len(s5_csv_tables)} relational CSV tables generated "
+        f"(Parquet tables: {len(s5_rel_parquet_tables)}, Data Dictionary: {s5_data_dict_exists})"
+    )
     lines.append(
         f"  - Consolidated wide table: {s5_wide_rows} rows x {s5_wide_cols} columns "
         f"(CSV: {s5_wide_csv_exists}, Parquet: {s5_wide_parquet_exists}, SQLite DB: {s5_sqlite_exists})"

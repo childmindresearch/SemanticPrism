@@ -21,8 +21,11 @@ EXTRACTION_RULES = """
 CRITICAL EXTRACTION RULES:
 1. **Verbatim Fidelity for Free-Text & Numbers**: For `str`, `int`, and `float` fields, extract mentions, phrases, and values EXACTLY as they appear in the source text without paraphrasing or inventing values.
 2. **Categorical Mapping for `Enum(...)` & Boolean (`bool`) Fields**: For fields typed as `Enum(...)` or `List[Enum(...)]`, map the text evidence to the single best-matching allowed choice(s) listed in `Enum(...)` (or `'Other'` when the text mentions a relevant concept not covered by a specific choice). For `bool` fields, set `true` or `false` ONLY when the text explicitly affirms or negates the condition/attribute.
-3. **Sparse JSON & Strict Null Rule (Zero Hallucination)**: OMIT any field or domain schema key that is NOT explicitly mentioned or supported by the text (omitted keys automatically default to `None`). NEVER guess, infer, extrapolate, or emit long lists of `"field": null` keys.
-4. **Pure JSON Object Output**: Every extracted attribute must be directly grounded in the provided document excerpt. Return ONLY a single valid JSON object `{...}` (return `{}` if no fields apply). Do NOT wrap in a list and do NOT include markdown commentary.
+3. **Single-Item vs. Repeated List (`List[...]`) Cardinality**:
+   - For single-value fields (`Optional[str]`, `int`, `float`, `bool`, `Enum`, or single nested `BaseModel`), emit ONE scalar value or ONE nested `{...}` object (do NOT wrap single-value fields in `[]`).
+   - For `List[...]` fields (`List[str]`, `List[Enum]`, `List[BaseModel]`), emit a JSON array `[...]` with one separate entry per distinct item, observation, or entity mentioned in the excerpt.
+4. **Sparse JSON & Strict Null Rule (Zero Hallucination)**: OMIT any field or domain schema key that is NOT explicitly mentioned or supported by the text (omitted keys automatically default to `None`). NEVER guess, infer, extrapolate, or emit long lists of `"field": null` keys.
+5. **Pure Top-Level JSON Object Output**: Every extracted attribute must be directly grounded in the provided document excerpt. Return ONLY a single valid top-level JSON object `{...}` (return `{}` if no fields apply), with no markdown commentary.
 """.strip()
 
 TRIAGE_RULES = """

@@ -21,11 +21,12 @@ Workflow Phases & Output Artifacts:
               * outputs/05_extraction/extraction_state.db
               * outputs/05_extraction/extracts/<doc_id>/<doc_id>__<module>__<Class>.json
               * outputs/payload_text/stage_05_extraction/<Class>.txt
-  - Phase 4 : Relational & Consolidated Wide-Table Aggregation
-              * outputs/05_extraction/aggregated_tables/<Schema>.csv & <Schema>_<child>.csv
-              * outputs/05_extraction/aggregated_tables/consolidated_wide.csv
-              * outputs/05_extraction/aggregated_tables/consolidated_wide.parquet
-              * outputs/05_extraction/aggregated_tables/aggregated_data.db (SQLite)
+  - Phase 4 : Schema-Driven Relational & Consolidated Wide-Table Aggregation
+              * outputs/05_extraction/aggregated_tables/aggregated_data.db (SQLite + PK/FK + v_<Schema> views)
+              * outputs/05_extraction/aggregated_tables/consolidated_wide.csv & consolidated_wide.parquet
+              * outputs/05_extraction/aggregated_tables/data_dictionary.csv
+              * outputs/05_extraction/aggregated_tables/relational_csv/<Schema>.csv & <Schema>__<child>.csv
+              * outputs/05_extraction/aggregated_tables/relational_parquet/<Schema>.parquet & <Schema>__<child>.parquet
 """
 
 from __future__ import annotations

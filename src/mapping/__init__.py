@@ -3,11 +3,16 @@ SemanticPrism Stage 5: Schema-Driven Extraction & Relational Aggregation Package
 """
 
 from src.mapping.aggregator import (
+    ColumnMeta,
     DataAggregator,
+    FieldSpec,
+    TableSpec,
     build_consolidated_wide_table,
     extract_relational_tables,
     flatten_dict,
+    infer_parquet_dtype,
     infer_sqlite_type,
+    inspect_model_fields,
     is_scalar,
 )
 from src.mapping.pipeline import (
@@ -66,8 +71,13 @@ __all__ = [
     "build_triage_prompt",
     "build_extraction_prompt",
     "build_unified_extraction_prompt",
+    "ColumnMeta",
+    "FieldSpec",
+    "TableSpec",
     "is_scalar",
     "infer_sqlite_type",
+    "infer_parquet_dtype",
+    "inspect_model_fields",
     "flatten_dict",
     "extract_relational_tables",
     "build_consolidated_wide_table",
