@@ -87,7 +87,7 @@ LOAD_IN_8BIT: bool = False                             # Enable 8-bit quantizati
 ATTN_IMPLEMENTATION: str = "auto"                      # "auto", "flash_attention_2", "sdpa", or "eager"
 BATCH_SIZE: Union[int, str] = "auto"                   # "auto" (continuous device-relative) or explicit int
 TEMPERATURE: float = 0.0                               # 0.0 for deterministic greedy decoding
-REPETITION_PENALTY: float = 1.05                       # Mild penalty to prevent greedy repetition loops
+REPETITION_PENALTY: float = 1.0                        # 1.0 (disabled) avoids penalizing schema keys & Enum literals
 CONSTRAIN_JSON: bool = True                            # Force JSON '{' prefix & bracket-balanced early stopping
 MANAGE_VRAM: bool = True                               # Flush and offload GPU/MPS memory after extraction completes
 DRY_RUN: bool = False                                  # Set True to preview prompts without running LLM generation
@@ -107,13 +107,13 @@ EXTRACT_MODE: str = MASTER_STAGE5_EXTRACT_MODE                # "unified" (recom
 
 # --- 4. Context Window, Chunking & Triage Settings ---
 CONTEXT_WINDOW_CAP: Union[int, str] = "auto"           # "auto" = full native model context window, or int cap
-MAX_NEW_TOKENS: int = 1280                             # Max generated tokens per sparse JSON extraction call
+MAX_NEW_TOKENS: int = 1024                             # Max generated tokens per sparse JSON extraction call
 TRIAGE_MAX_NEW_TOKENS: int = 256                       # Max generated tokens for fast schema relevance triage
 CHUNK_SIZE_WORDS: int = 3000                           # Target word count per chunk (keeps docs <= 3000 words whole)
 CHUNK_OVERLAP_WORDS: int = 100                         # Overlapping words between consecutive chunks on very long docs
 MAX_SCHEMAS_PER_ENVELOPE: int = 6                      # Max top-level schemas bundled into a single static unified pass
-ENABLE_TRIAGE: bool = True                             # Run fast triage pass when candidate schemas exceed envelope cap
-TRIAGE_THRESHOLD: int = 6                              # Only run triage when candidate schema count >= threshold
+ENABLE_TRIAGE: bool = True                             # Run fast triage pass when candidate schemas exceed threshold
+TRIAGE_THRESHOLD: int = 19                             # For <=18 schemas, 3 static bundles run faster than triage+queues
 FALLBACK_ON_EMPTY_TRIAGE: bool = False                 # False = skip chunk if triage selects 0 schemas; True = run all
 
 # --- 5. Output, Caching & Logging Settings ---

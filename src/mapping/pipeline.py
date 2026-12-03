@@ -92,6 +92,7 @@ except Exception:
 from src.mapping.aggregator import DataAggregator
 from src.mapping.prompts import (
     STAGE5_USER_PROMPT_TEMPLATE,
+    _format_type_annotation,
     build_extraction_prompt,
     build_triage_prompt,
     build_unified_extraction_prompt,
@@ -308,13 +309,16 @@ def sanitize_filename(name: str) -> str:
 
 
 def _compute_schema_hash(schema_meta: SchemaMeta) -> str:
-    """Computes a deterministic 16-char hash of a schema class's field names and annotations."""
+    """
+    Computes a process-deterministic `v2:` hash of a schema class's field names and canonical
+    type/Enum annotations (independent of dynamic module names or `PYTHONHASHSEED`).
+    """
     sig_items = sorted(
-        f"{fname}:{finfo.annotation!r}"
+        f"{fname}:{_format_type_annotation(finfo.annotation)}"
         for fname, finfo in schema_meta.schema_cls.model_fields.items()
     )
     raw = f"{schema_meta.qualified_name}|" + "|".join(sig_items)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return "v2:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class ResumeTracker:
@@ -337,6 +341,7 @@ class ResumeTracker:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
+        self._closed: bool = False
         self._completed_by_doc: Dict[str, Set[str]] = defaultdict(set)
         self._completed_schema_hashes: Dict[Tuple[str, str], str] = {}
         self._populated_pairs: Set[Tuple[str, str]] = set()
@@ -414,8 +419,12 @@ class ResumeTracker:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self._conn.commit()
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
                 self._conn.close()
             except Exception:
                 pass
@@ -489,21 +498,37 @@ class ResumeTracker:
         chunk_idx: int,
         instance: Optional[BaseModel],
     ) -> Path:
+        return self.save_chunk_results_batch(doc_id, chunk_idx, [(schema_meta, instance)])
+
+    def save_chunk_results_batch(
+        self,
+        doc_id: str,
+        chunk_idx: int,
+        items: List[Tuple[SchemaMeta, Optional[BaseModel]]],
+    ) -> Path:
+        if not items:
+            return self.db_path
         s_doc = str(doc_id)
-        q_name = schema_meta.qualified_name
         c_idx = int(chunk_idx)
-        if instance is None or not has_extracted_content(instance):
-            payload_str = "null"
-        else:
-            payload_str = json.dumps(instance.model_dump(mode="json"), cls=SafeJSONEncoder)
+        rows_to_write: List[Tuple[str, str, int, str]] = []
+        for schema_meta, instance in items:
+            q_name = schema_meta.qualified_name
+            if instance is None or not has_extracted_content(instance):
+                payload_str = "null"
+            else:
+                payload_str = json.dumps(instance.model_dump(mode="json"), cls=SafeJSONEncoder)
+            rows_to_write.append((s_doc, q_name, c_idx, payload_str))
 
         with self._lock:
-            self._conn.execute(
+            if self._closed:
+                return self.db_path
+            self._conn.executemany(
                 "INSERT OR REPLACE INTO schema_chunks (doc_id, qualified_name, chunk_idx, payload_json) VALUES (?, ?, ?, ?)",
-                (s_doc, q_name, c_idx, payload_str),
+                rows_to_write,
             )
             self._conn.commit()
-            self._chunk_done.add((s_doc, q_name, c_idx))
+            for _, q_name, _, _ in rows_to_write:
+                self._chunk_done.add((s_doc, q_name, c_idx))
         return self.db_path
 
     def get_triage_chunk_file(self, doc_id: str, chunk_idx: int) -> Path:
@@ -563,6 +588,8 @@ class ResumeTracker:
         c_idx = int(chunk_idx)
         payload_str = json.dumps(list(relevant_schemas))
         with self._lock:
+            if self._closed:
+                return self.db_path
             self._conn.execute(
                 "INSERT OR REPLACE INTO triage_chunks (doc_id, chunk_idx, relevant_json) VALUES (?, ?, ?)",
                 (s_doc, c_idx, payload_str),
@@ -595,6 +622,18 @@ class ResumeTracker:
                 self._hydrate_legacy_doc_if_needed(doc_id)
             return set(self._completed_by_doc.get(s_doc, set()))
 
+    @staticmethod
+    def _is_valid_json_file(path: Path) -> bool:
+        if not path.exists():
+            return False
+        try:
+            if path.stat().st_size == 0:
+                return False
+            json.loads(path.read_text(encoding="utf-8"))
+            return True
+        except Exception:
+            return False
+
     def is_schema_completed(self, doc_id: str, schema_meta: SchemaMeta) -> bool:
         if self.mode == "overwrite":
             return False
@@ -604,27 +643,35 @@ class ResumeTracker:
         with self._lock:
             if q_name in self._completed_by_doc.get(s_doc, ()):
                 prev_hash = self._completed_schema_hashes.get((s_doc, q_name), "")
-                # Backward-compatible: empty prev_hash from older runs stays valid;
-                # non-empty mismatch invalidates stale schema chunks and re-extracts.
-                if prev_hash and prev_hash != cur_hash:
+                # Backward-compatible: empty prev_hash or legacy unprefixed salted hashes remain valid
+                # (upgraded in-memory to v2), while true `v2:` schema-field changes invalidate cleanly.
+                if prev_hash.startswith("v2:") and prev_hash != cur_hash:
                     self._completed_by_doc[s_doc].discard(q_name)
                     self._completed_schema_hashes.pop((s_doc, q_name), None)
                     self._populated_pairs.discard((s_doc, q_name))
-                    self._conn.execute(
-                        "DELETE FROM schema_chunks WHERE doc_id = ? AND qualified_name = ?",
-                        (s_doc, q_name),
-                    )
-                    self._conn.commit()
+                    if not self._closed:
+                        self._conn.execute(
+                            "DELETE FROM schema_chunks WHERE doc_id = ? AND qualified_name = ?",
+                            (s_doc, q_name),
+                        )
+                        self._conn.commit()
                     stale_chunks = [k for k in self._chunk_done if k[0] == s_doc and k[1] == q_name]
                     for ck in stale_chunks:
                         self._chunk_done.discard(ck)
                     return False
+                if prev_hash != cur_hash:
+                    self._completed_schema_hashes[(s_doc, q_name)] = cur_hash
                 if (s_doc, q_name) in self._populated_pairs:
-                    return self.get_output_file(doc_id, schema_meta).exists()
+                    out_file = self.get_output_file(doc_id, schema_meta)
+                    if not self._is_valid_json_file(out_file):
+                        self._completed_by_doc[s_doc].discard(q_name)
+                        self._populated_pairs.discard((s_doc, q_name))
+                        return False
+                    return True
                 return True
             self._hydrate_legacy_doc_if_needed(doc_id)
             if q_name in self._completed_by_doc.get(s_doc, ()):
-                return self.get_output_file(doc_id, schema_meta).exists()
+                return self._is_valid_json_file(self.get_output_file(doc_id, schema_meta))
         return False
 
     def mark_schema_completed(
@@ -638,13 +685,22 @@ class ResumeTracker:
         pop_int = 1 if is_populated else 0
         s_hash = _compute_schema_hash(schema_meta)
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO completed_doc_schemas (doc_id, qualified_name, is_populated, schema_hash) VALUES (?, ?, ?, ?)",
-                (s_doc, q_name, pop_int, s_hash),
-            )
-            self._conn.commit()
+            if not self._closed:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO completed_doc_schemas (doc_id, qualified_name, is_populated, schema_hash) VALUES (?, ?, ?, ?)",
+                    (s_doc, q_name, pop_int, s_hash),
+                )
+                # Prune finalized intermediate chunk rows so extraction_state.db stays compact and instant on resume
+                self._conn.execute(
+                    "DELETE FROM schema_chunks WHERE doc_id = ? AND qualified_name = ?",
+                    (s_doc, q_name),
+                )
+                self._conn.commit()
             self._completed_by_doc[s_doc].add(q_name)
             self._completed_schema_hashes[(s_doc, q_name)] = s_hash
+            stale_chunks = [k for k in self._chunk_done if k[0] == s_doc and k[1] == q_name]
+            for ck in stale_chunks:
+                self._chunk_done.discard(ck)
             if is_populated:
                 self._populated_pairs.add((s_doc, q_name))
             else:
@@ -659,10 +715,17 @@ class ResumeTracker:
         out_file = self.get_output_file(doc_id, schema_meta)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         is_pop = bool(extracted_data)
-        out_file.write_text(
-            json.dumps(extracted_data, indent=2, cls=SafeJSONEncoder),
-            encoding="utf-8",
-        )
+        payload = json.dumps(extracted_data, indent=2, cls=SafeJSONEncoder)
+        tmp_file = out_file.parent / f".{out_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp_file.write_text(payload, encoding="utf-8")
+            os.replace(tmp_file, out_file)
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except Exception:
+                    pass
         self.mark_schema_completed(doc_id, schema_meta, is_populated=is_pop)
         return out_file
 
@@ -975,16 +1038,17 @@ class SemanticPrismStage5Pipeline:
         attn_implementation: str = "auto",
         batch_size: Union[int, str] = "auto",
         temperature: float = 0.0,
-        repetition_penalty: float = 1.05,
+        repetition_penalty: Optional[float] = 1.0,
         constrain_json: bool = True,
         context_window_cap: Union[int, str] = "auto",
-        max_new_tokens: int = 1280,
+        max_new_tokens: int = 1024,
         triage_max_new_tokens: int = 256,
         chunk_size_words: int = 3000,
         chunk_overlap_words: int = 100,
         enable_triage: bool = True,
-        triage_threshold: int = 6,
+        triage_threshold: int = 19,
         max_schemas_per_envelope: int = 6,
+        checkpoint_wave_docs: int = 200,
         fallback_on_empty_triage: bool = False,
         schema_path: Union[str, Path] = "outputs/04_synthesis/schemas/master_ontology.py",
         target_class_name: Optional[str] = None,
@@ -1020,7 +1084,11 @@ class SemanticPrismStage5Pipeline:
         self.attn_implementation = attn_implementation
         self.batch_size = batch_size
         self.temperature = temperature
-        self.repetition_penalty = repetition_penalty
+        self.repetition_penalty: Optional[float] = (
+            float(repetition_penalty)
+            if (repetition_penalty is not None and float(repetition_penalty) > 1.0)
+            else None
+        )
         self.constrain_json = constrain_json
         self.context_window_cap = context_window_cap
         self.max_new_tokens = max_new_tokens
@@ -1030,6 +1098,7 @@ class SemanticPrismStage5Pipeline:
         self.enable_triage = enable_triage
         self.triage_threshold = triage_threshold
         self.max_schemas_per_envelope = max(1, int(max_schemas_per_envelope))
+        self.checkpoint_wave_docs = max(1, int(checkpoint_wave_docs))
         self.fallback_on_empty_triage = fallback_on_empty_triage
         self.schema_path = Path(schema_path)
         self.target_class_name = target_class_name
@@ -1600,71 +1669,7 @@ class SemanticPrismStage5Pipeline:
         # Load engine BEFORE chunking so `self.prism.context_window` reflects the true model context limit
         self._ensure_engine_loaded(dry_run=dry_run)
 
-        # Prepare per-document chunks using the active model's real context window
-        doc_chunks_map: Dict[str, List[str]] = {}
-        doc_pending_schemas: Dict[str, List[SchemaMeta]] = {}
-        all_chunk_records: List[Dict[str, Any]] = []
-        doc_word_counts: List[int] = []
-        whole_doc_count = 0
-
-        for doc_id, text, pending in pending_docs:
-            chunks = self._safe_chunk_document(text)
-            if not chunks:
-                for s in pending:
-                    self.tracker.save_extraction(doc_id, s, [])
-                continue
-
-            doc_words = len(text.split())
-            doc_word_counts.append(doc_words)
-            if len(chunks) == 1:
-                whole_doc_count += 1
-
-            doc_chunks_map[doc_id] = chunks
-            doc_pending_schemas[doc_id] = pending
-
-            for chunk_idx, ch_text in enumerate(chunks):
-                all_chunk_records.append(
-                    {
-                        "id": f"{doc_id}::chunk_{chunk_idx}",
-                        "text": ch_text,
-                        "doc_id": doc_id,
-                        "chunk_idx": chunk_idx,
-                        "pending_schemas": pending,
-                    }
-                )
-
-        if doc_word_counts:
-            sorted_wc = sorted(doc_word_counts)
-            min_w = sorted_wc[0]
-            med_w = sorted_wc[len(sorted_wc) // 2]
-            max_w = sorted_wc[-1]
-            whole_pct = (100.0 * whole_doc_count) / max(1, len(doc_word_counts))
-            self._log(
-                "Phase 2: Corpus Chunking",
-                f"Prepared {len(all_chunk_records)} chunk(s) across {len(doc_word_counts)} pending doc(s) "
-                f"(target_chunk_words={self.chunk_size_words}; words/doc: min={min_w}, median={med_w}, max={max_w}; "
-                f"{whole_doc_count}/{len(doc_word_counts)} [{whole_pct:.1f}%] kept as whole single-chunk docs).",
-            )
-
-        if not all_chunk_records:
-            self._log("Phase 3: Extraction", "All documents and schemas are already completed.")
-            return
-
-        # Pass 3a: Fast Relevance Triage
-        chunk_to_schemas = self._run_triage_pass(
-            chunk_records=all_chunk_records,
-            target_schemas=target_schemas,
-            dry_run=dry_run,
-        )
-
-        # Group required (doc_id, chunk_idx, chunk_text) items into Fixed Static Schema Envelopes
-        # (preventing combinatorial subset queue shattering across thousands of unique schema tuples)
         schema_by_qname: Dict[str, SchemaMeta] = {s.qualified_name: s for s in target_schemas}
-        chunk_text_lookup: Dict[Tuple[str, int], str] = {
-            (rec["doc_id"], rec["chunk_idx"]): rec["text"]
-            for rec in all_chunk_records
-        }
-
         max_per_env = max(1, self.max_schemas_per_envelope)
         static_bundles: List[List[SchemaMeta]] = [
             target_schemas[i : i + max_per_env]
@@ -1676,419 +1681,539 @@ class SemanticPrismStage5Pipeline:
             for s in bundle
         }
 
-        # Store chunk-level BaseModel results in memory: (doc_id, qualified_name) -> List[BaseModel]
-        extracted_chunk_models: Dict[Tuple[str, str], List[BaseModel]] = defaultdict(list)
-        schema_work_queues: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-        static_bundle_queues: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-        remaining_doc_schema_chunks: Dict[Tuple[str, str], int] = defaultdict(int)
-        finalized_doc_schemas: Set[Tuple[str, str]] = set()
-        consolidated_count = 0
-        non_empty_count = 0
-
         def _compute_adaptive_max_new_tokens(work_list: List[Dict[str, Any]], num_schemas_in_call: int) -> int:
             """
             Sizes `max_new_tokens` for sparse non-null JSON output (where absent fields are omitted
-            rather than emitted as `"field": null`), preventing runaway 3,072-token batch stalls.
+            rather than emitted as `"field": null`), preventing runaway batch stalls.
             """
             if not work_list:
                 return self.max_new_tokens
             word_lengths = sorted(len(w["text"].split()) for w in work_list)
             p90_words = word_lengths[min(len(word_lengths) - 1, int(0.9 * len(word_lengths)))]
             if p90_words <= 250:
-                estimated = 384 + (128 * num_schemas_in_call)
-                return min(self.max_new_tokens, max(512, estimated))
+                estimated = 256 + (96 * num_schemas_in_call)
+                return min(self.max_new_tokens, max(384, estimated))
             if num_schemas_in_call > 1:
-                return min(max(self.max_new_tokens, 1024), max(self.max_new_tokens, min(1536, 280 * num_schemas_in_call)))
-            return min(self.max_new_tokens, 1024)
+                return min(max(self.max_new_tokens, 768), max(768, min(1024, 200 * num_schemas_in_call)))
+            return min(self.max_new_tokens, 768)
 
-        def _finalize_doc_schema_if_ready(doc_id_val: str, s_meta_val: SchemaMeta) -> None:
-            nonlocal consolidated_count, non_empty_count
-            key = (doc_id_val, s_meta_val.qualified_name)
-            with self._state_lock:
-                if key in finalized_doc_schemas:
-                    return
-                if remaining_doc_schema_chunks.get(key, 0) > 0:
-                    return
-                finalized_doc_schemas.add(key)
-                chunk_instances = list(extracted_chunk_models.pop(key, []))
-            merged_doc_model = merge_pydantic_instances(chunk_instances, s_meta_val.schema_cls)
-            if merged_doc_model is not None and has_extracted_content(merged_doc_model):
-                serialized = merged_doc_model.model_dump(mode="json")
-                out_f = self.tracker.save_extraction(doc_id_val, s_meta_val, serialized)
-                with self._state_lock:
-                    non_empty_count += 1
-                    consolidated_count += 1
-                status_label = "populated"
-            else:
-                out_f = self.tracker.save_extraction(doc_id_val, s_meta_val, [])
-                with self._state_lock:
-                    consolidated_count += 1
-                status_label = "empty"
-            self._log(
-                "Phase 3c: Document Saved",
-                f"Consolidated doc '{doc_id_val}' for schema '{s_meta_val.name}' ({status_label}) -> {out_f.name}",
-            )
+        wave_size = max(1, self.checkpoint_wave_docs)
+        doc_waves: List[List[Tuple[str, str, List[SchemaMeta]]]] = [
+            pending_docs[w_i : w_i + wave_size]
+            for w_i in range(0, len(pending_docs), wave_size)
+        ]
+        total_waves = len(doc_waves)
+        total_consolidated_count = 0
+        total_non_empty_count = 0
 
-        for (doc_id, chunk_idx), selected_schemas in chunk_to_schemas.items():
-            ch_text = chunk_text_lookup[(doc_id, chunk_idx)]
-            uncached_for_chunk: List[SchemaMeta] = []
-            for s_meta in selected_schemas:
-                if self.tracker.is_chunk_completed(doc_id, s_meta, chunk_idx):
-                    cached_inst = self.tracker.load_chunk_result(doc_id, s_meta, chunk_idx)
-                    if cached_inst is not None and has_extracted_content(cached_inst):
-                        extracted_chunk_models[(doc_id, s_meta.qualified_name)].append(cached_inst)
-                else:
-                    remaining_doc_schema_chunks[(doc_id, s_meta.qualified_name)] += 1
-                    uncached_for_chunk.append(s_meta)
+        for wave_idx, wave_docs in enumerate(doc_waves, start=1):
+            if total_waves > 1:
+                self._log(
+                    "Phase 3: Checkpoint Wave",
+                    f"Starting Wave {wave_idx}/{total_waves} ({len(wave_docs)} pending document(s))...",
+                )
 
-            if not uncached_for_chunk:
+            doc_pending_schemas: Dict[str, List[SchemaMeta]] = {}
+            all_chunk_records: List[Dict[str, Any]] = []
+            doc_word_counts: List[int] = []
+            whole_doc_count = 0
+
+            for doc_id, text, pending in wave_docs:
+                chunks = self._safe_chunk_document(text)
+                if not chunks:
+                    for s in pending:
+                        self.tracker.save_extraction(doc_id, s, [])
+                    continue
+
+                doc_words = len(text.split())
+                doc_word_counts.append(doc_words)
+                if len(chunks) == 1:
+                    whole_doc_count += 1
+
+                doc_pending_schemas[doc_id] = pending
+
+                for chunk_idx, ch_text in enumerate(chunks):
+                    all_chunk_records.append(
+                        {
+                            "id": f"{doc_id}::chunk_{chunk_idx}",
+                            "text": ch_text,
+                            "doc_id": doc_id,
+                            "chunk_idx": chunk_idx,
+                            "pending_schemas": pending,
+                        }
+                    )
+
+            if doc_word_counts:
+                sorted_wc = sorted(doc_word_counts)
+                min_w = sorted_wc[0]
+                med_w = sorted_wc[len(sorted_wc) // 2]
+                max_w = sorted_wc[-1]
+                whole_pct = (100.0 * whole_doc_count) / max(1, len(doc_word_counts))
+                wave_prefix = f"[Wave {wave_idx}/{total_waves}] " if total_waves > 1 else ""
+                self._log(
+                    "Phase 2: Corpus Chunking",
+                    f"{wave_prefix}Prepared {len(all_chunk_records)} chunk(s) across {len(doc_word_counts)} pending doc(s) "
+                    f"(target_chunk_words={self.chunk_size_words}; words/doc: min={min_w}, median={med_w}, max={max_w}; "
+                    f"{whole_doc_count}/{len(doc_word_counts)} [{whole_pct:.1f}%] kept as whole single-chunk docs).",
+                )
+
+            if not all_chunk_records:
                 continue
 
-            if self.extract_mode == "unified" and len(target_schemas) > 1:
-                by_static_bundle: Dict[int, List[SchemaMeta]] = defaultdict(list)
-                for s_meta in uncached_for_chunk:
-                    by_static_bundle[schema_to_static_bundle[s_meta.qualified_name]].append(s_meta)
+            # Pass 3a: Fast Relevance Triage (runs when candidate schemas >= triage_threshold)
+            chunk_to_schemas = self._run_triage_pass(
+                chunk_records=all_chunk_records,
+                target_schemas=target_schemas,
+                dry_run=dry_run,
+            )
 
-                for b_i, active_in_bundle in by_static_bundle.items():
-                    if len(active_in_bundle) == 1:
-                        only_s = active_in_bundle[0]
+            chunk_text_lookup: Dict[Tuple[str, int], str] = {
+                (rec["doc_id"], rec["chunk_idx"]): rec["text"]
+                for rec in all_chunk_records
+            }
+
+            # Key chunk models by `chunk_idx` so multi-chunk documents ALWAYS merge in strict 0 -> 1 -> 2 order
+            extracted_chunk_models: Dict[Tuple[str, str], Dict[int, BaseModel]] = defaultdict(dict)
+            schema_work_queues: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            static_bundle_queues: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+            remaining_doc_schema_chunks: Dict[Tuple[str, str], int] = defaultdict(int)
+            finalized_doc_schemas: Set[Tuple[str, str]] = set()
+            consolidated_count = 0
+            non_empty_count = 0
+
+            def _finalize_doc_schema_if_ready(doc_id_val: str, s_meta_val: SchemaMeta) -> None:
+                nonlocal consolidated_count, non_empty_count, total_consolidated_count, total_non_empty_count
+                key = (doc_id_val, s_meta_val.qualified_name)
+                with self._state_lock:
+                    if key in finalized_doc_schemas:
+                        return
+                    if remaining_doc_schema_chunks.get(key, 0) > 0:
+                        return
+                    finalized_doc_schemas.add(key)
+                    chunk_map = extracted_chunk_models.pop(key, {})
+                    ordered_chunk_instances = [chunk_map[c_i] for c_i in sorted(chunk_map.keys())]
+                merged_doc_model = merge_pydantic_instances(ordered_chunk_instances, s_meta_val.schema_cls)
+                if merged_doc_model is not None and has_extracted_content(merged_doc_model):
+                    serialized = merged_doc_model.model_dump(mode="json")
+                    out_f = self.tracker.save_extraction(doc_id_val, s_meta_val, serialized)
+                    with self._state_lock:
+                        non_empty_count += 1
+                        consolidated_count += 1
+                        total_non_empty_count += 1
+                        total_consolidated_count += 1
+                    status_label = "populated"
+                else:
+                    out_f = self.tracker.save_extraction(doc_id_val, s_meta_val, [])
+                    with self._state_lock:
+                        consolidated_count += 1
+                        total_consolidated_count += 1
+                    status_label = "empty"
+                self._log(
+                    "Phase 3c: Document Saved",
+                    f"Consolidated doc '{doc_id_val}' for schema '{s_meta_val.name}' ({status_label}) -> {out_f.name}",
+                )
+
+            for (doc_id, chunk_idx), selected_schemas in chunk_to_schemas.items():
+                ch_text = chunk_text_lookup[(doc_id, chunk_idx)]
+                uncached_for_chunk: List[SchemaMeta] = []
+                for s_meta in selected_schemas:
+                    if self.tracker.is_chunk_completed(doc_id, s_meta, chunk_idx):
+                        cached_inst = self.tracker.load_chunk_result(doc_id, s_meta, chunk_idx)
+                        if cached_inst is not None and has_extracted_content(cached_inst):
+                            extracted_chunk_models[(doc_id, s_meta.qualified_name)][int(chunk_idx)] = cached_inst
+                    else:
+                        remaining_doc_schema_chunks[(doc_id, s_meta.qualified_name)] += 1
+                        uncached_for_chunk.append(s_meta)
+
+                if not uncached_for_chunk:
+                    continue
+
+                if self.extract_mode == "unified" and len(target_schemas) > 1:
+                    if len(uncached_for_chunk) == 1:
+                        only_s = uncached_for_chunk[0]
                         schema_work_queues[only_s.qualified_name].append(
                             {
                                 "id": f"{doc_id}::chunk_{chunk_idx}::{only_s.qualified_name}",
                                 "text": ch_text,
                                 "doc_id": doc_id,
-                                "chunk_idx": chunk_idx,
+                                "chunk_idx": int(chunk_idx),
                                 "qualified_name": only_s.qualified_name,
                             }
                         )
                     else:
-                        static_bundle_queues[b_i].append(
+                        by_static_bundle: Dict[int, List[SchemaMeta]] = defaultdict(list)
+                        for s_meta in uncached_for_chunk:
+                            by_static_bundle[schema_to_static_bundle[s_meta.qualified_name]].append(s_meta)
+
+                        for b_i, active_in_bundle in by_static_bundle.items():
+                            static_bundle_queues[b_i].append(
+                                {
+                                    "id": f"{doc_id}::chunk_{chunk_idx}::static_bundle_{b_i}",
+                                    "text": ch_text,
+                                    "doc_id": doc_id,
+                                    "chunk_idx": int(chunk_idx),
+                                    "active_qnames": {s.qualified_name for s in active_in_bundle},
+                                }
+                            )
+                else:
+                    for s_meta in uncached_for_chunk:
+                        schema_work_queues[s_meta.qualified_name].append(
                             {
-                                "id": f"{doc_id}::chunk_{chunk_idx}::static_bundle_{b_i}",
+                                "id": f"{doc_id}::chunk_{chunk_idx}::{s_meta.qualified_name}",
                                 "text": ch_text,
                                 "doc_id": doc_id,
-                                "chunk_idx": chunk_idx,
-                                "active_qnames": {s.qualified_name for s in active_in_bundle},
+                                "chunk_idx": int(chunk_idx),
+                                "qualified_name": s_meta.qualified_name,
                             }
                         )
-            else:
-                for s_meta in uncached_for_chunk:
-                    schema_work_queues[s_meta.qualified_name].append(
-                        {
-                            "id": f"{doc_id}::chunk_{chunk_idx}::{s_meta.qualified_name}",
-                            "text": ch_text,
-                            "doc_id": doc_id,
-                            "chunk_idx": chunk_idx,
-                            "qualified_name": s_meta.qualified_name,
-                        }
+
+            if not dry_run:
+                # Immediately finalize any (doc_id, schema) pairs that require 0 LLM chunk calls
+                for doc_id, pending_list in doc_pending_schemas.items():
+                    for s_meta in pending_list:
+                        if remaining_doc_schema_chunks.get((doc_id, s_meta.qualified_name), 0) == 0:
+                            _finalize_doc_schema_if_ready(doc_id, s_meta)
+
+            # Pass 3b (Part 1): Fixed Static Unified Envelope Multi-Schema Extraction
+            active_bundle_indices = sorted(k for k, v in static_bundle_queues.items() if v)
+            total_unified_bundles = len(active_bundle_indices)
+            for run_pos, b_i in enumerate(active_bundle_indices, start=1):
+                bundle_work_items = static_bundle_queues[b_i]
+                bundle_schemas = static_bundles[b_i]
+                envelope_cls, field_to_schema = build_unified_envelope_model(bundle_schemas, bundle_index=b_i + 1)
+                sys_prompt = build_unified_extraction_prompt(field_to_schema)
+                schema_names_str = ", ".join(f"`{s.name}`" for s in bundle_schemas)
+                instruction = (
+                    f"Extract ONLY explicitly stated factual fields matching ({schema_names_str}) "
+                    f"into a single sparse JSON object. Omit any unmentioned fields or absent domain schemas "
+                    f"(return `{{}}` if none apply)."
+                )
+
+                effective_max_tokens = _compute_adaptive_max_new_tokens(bundle_work_items, len(bundle_schemas))
+                bundle_sys_tokens = estimate_tokens(sys_prompt)
+                bundle_batch_size = resolve_stage5_batch_size(
+                    requested_batch_size=self.batch_size,
+                    model=getattr(self.prism, "model", None),
+                    device=getattr(self.prism, "device", self.device),
+                    items=bundle_work_items,
+                    sys_prompt_tokens=bundle_sys_tokens,
+                    max_new_tokens=effective_max_tokens,
+                    max_batch_size=24,
+                )
+
+                self._maybe_save_payload(
+                    f"unified_envelope_bundle_{b_i + 1}",
+                    sys_prompt,
+                    f'Document Excerpt:\n"""\n{bundle_work_items[0]["text"]}\n"""\n\n{instruction}',
+                )
+
+                total_bundle_chunks = len(bundle_work_items)
+                bundle_label = "+".join(s.name for s in bundle_schemas)
+                self._log(
+                    "Phase 3b: Unified Extraction",
+                    f"[Static Bundle {run_pos}/{total_unified_bundles}] Extracting {len(bundle_schemas)} schemas "
+                    f"({bundle_label}) across {total_bundle_chunks} chunk(s) "
+                    f"(batch_size={bundle_batch_size}, max_new_tokens={effective_max_tokens})...",
+                )
+
+                work_meta_by_id = {w["id"]: w for w in bundle_work_items}
+                prism_inputs = [{"id": w["id"], "text": w["text"]} for w in bundle_work_items]
+                bundle_start_ts = time.time()
+                bundle_done_chunks = 0
+                handled_bundle_ids: Set[str] = set()
+
+                def _on_unified_batch_start(
+                    batch_idx: int,
+                    total_batches: int,
+                    batch_records: List[Any],
+                    _pos: int = run_pos,
+                    _label: str = bundle_label,
+                ) -> None:
+                    self._log(
+                        "Phase 3b: Unified Extraction",
+                        f"[Static Bundle {_pos}/{total_unified_bundles} '{_label}'] "
+                        f"Batch {batch_idx + 1}/{total_batches} starting (batch_size={len(batch_records)} chunk(s))...",
                     )
 
-        if not dry_run:
-            # Immediately finalize any (doc_id, schema) pairs that require 0 LLM chunk calls
+                def _on_unified_chunk_done(
+                    annotated_chunk: Dict[str, Any],
+                    _pos: int = run_pos,
+                    _total_chunks: int = total_bundle_chunks,
+                    _field_map: Dict[str, SchemaMeta] = field_to_schema,
+                    _lookup: Dict[str, Dict[str, Any]] = work_meta_by_id,
+                    _seen_ids: Set[str] = handled_bundle_ids,
+                    _env_cls: Type[BaseModel] = envelope_cls,
+                ) -> None:
+                    nonlocal bundle_done_chunks
+                    rec_id = str(annotated_chunk.get("record_id") or annotated_chunk.get("id") or "")
+                    w_info = _lookup.get(rec_id, {})
+                    c_doc_id = w_info.get("doc_id")
+                    c_idx = w_info.get("chunk_idx")
+                    active_qnames: Set[str] = w_info.get("active_qnames", set())
+                    if c_doc_id is None or c_idx is None:
+                        return
+                    with self._state_lock:
+                        if rec_id in _seen_ids:
+                            return
+                        _seen_ids.add(rec_id)
+
+                    parsed_items = annotated_chunk.get("parsed_items") or annotated_chunk.get("extracted_items") or []
+                    valid_envelopes: List[BaseModel] = []
+                    for m in parsed_items:
+                        if isinstance(m, BaseModel):
+                            valid_envelopes.append(m)
+                        elif isinstance(m, dict) and m:
+                            try:
+                                valid_envelopes.append(_env_cls.model_validate(m))
+                            except Exception:
+                                pass
+
+                    populated_schema_names: List[str] = []
+                    ready_to_finalize: List[SchemaMeta] = []
+                    batch_save_items: List[Tuple[SchemaMeta, Optional[BaseModel]]] = []
+
+                    for f_name, s_meta in _field_map.items():
+                        if s_meta.qualified_name not in active_qnames:
+                            continue
+                        sub_instances: List[BaseModel] = []
+                        for env_m in valid_envelopes:
+                            sub_val = getattr(env_m, f_name, None)
+                            if isinstance(sub_val, BaseModel) and has_extracted_content(sub_val):
+                                sub_instances.append(sub_val)
+                        merged_sub_inst = (
+                            merge_pydantic_instances(sub_instances, s_meta.schema_cls)
+                            if sub_instances
+                            else None
+                        )
+                        batch_save_items.append((s_meta, merged_sub_inst))
+
+                    self.tracker.save_chunk_results_batch(c_doc_id, int(c_idx), batch_save_items)
+
+                    with self._state_lock:
+                        for s_meta, merged_sub_inst in batch_save_items:
+                            key = (c_doc_id, s_meta.qualified_name)
+                            if merged_sub_inst is not None:
+                                extracted_chunk_models[key][int(c_idx)] = merged_sub_inst
+                                populated_schema_names.append(s_meta.name)
+                            remaining_doc_schema_chunks[key] = max(0, remaining_doc_schema_chunks.get(key, 1) - 1)
+                            if remaining_doc_schema_chunks[key] == 0 and not dry_run:
+                                ready_to_finalize.append(s_meta)
+                        bundle_done_chunks += 1
+                        cur_done = bundle_done_chunks
+
+                    elapsed = max(0.001, time.time() - bundle_start_ts)
+                    rate = cur_done / elapsed
+                    rem = max(0, _total_chunks - cur_done)
+                    eta_s = int(rem / rate) if rate > 0 else 0
+                    pct = (100.0 * cur_done) / max(1, _total_chunks)
+                    pop_summary = (
+                        f"populated: {', '.join(populated_schema_names)}"
+                        if populated_schema_names
+                        else f"0/{len(active_qnames)} populated"
+                    )
+                    self._log(
+                        "Phase 3b: Unified Extraction",
+                        f"[Static Bundle {_pos}/{total_unified_bundles} | "
+                        f"Chunk {cur_done}/{_total_chunks} ({pct:.1f}%) | "
+                        f"{rate:.2f} ch/s | ETA {eta_s}s] "
+                        f"Doc '{c_doc_id}' chunk #{c_idx} ({pop_summary})",
+                    )
+
+                    for s_meta in ready_to_finalize:
+                        _finalize_doc_schema_if_ready(c_doc_id, s_meta)
+
+                bundle_ret = self.prism.run(
+                    input_data=prism_inputs,
+                    id_column="id",
+                    text_column="text",
+                    task="extract",
+                    schema_cls=envelope_cls,
+                    prompt_template=STAGE5_USER_PROMPT_TEMPLATE,
+                    system_prompt=sys_prompt,
+                    instruction=instruction,
+                    max_new_tokens=effective_max_tokens,
+                    temperature=self.temperature,
+                    repetition_penalty=self.repetition_penalty,
+                    batch_size=bundle_batch_size,
+                    chunk=False,
+                    as_array=False,
+                    constrain_json=self.constrain_json,
+                    dedup=False,
+                    dry_run=dry_run,
+                    on_batch_start=_on_unified_batch_start,
+                    on_chunk_processed=_on_unified_chunk_done,
+                )
+                if not dry_run and bundle_ret:
+                    for r_item in bundle_ret:
+                        if isinstance(r_item, dict):
+                            _on_unified_chunk_done(r_item)
+
+            # Pass 3b (Part 2): Targeted Single-Schema Deep Extraction
+            total_schemas_with_work = len(schema_work_queues)
+            for s_idx, (qname, work_items) in enumerate(schema_work_queues.items(), start=1):
+                s_meta = schema_by_qname[qname]
+                sys_prompt = build_extraction_prompt(s_meta.schema_cls)
+                instruction = (
+                    f"Extract ONLY explicitly stated factual fields matching `{s_meta.name}` "
+                    f"into a single sparse JSON object. Omit any unmentioned or null fields (return `{{}}` if none apply)."
+                )
+
+                effective_max_tokens = _compute_adaptive_max_new_tokens(work_items, 1)
+                single_sys_tokens = estimate_tokens(sys_prompt)
+                single_batch_size = resolve_stage5_batch_size(
+                    requested_batch_size=self.batch_size,
+                    model=getattr(self.prism, "model", None),
+                    device=getattr(self.prism, "device", self.device),
+                    items=work_items,
+                    sys_prompt_tokens=single_sys_tokens,
+                    max_new_tokens=effective_max_tokens,
+                    max_batch_size=28,
+                )
+
+                if work_items:
+                    self._maybe_save_payload(
+                        s_meta.name,
+                        sys_prompt,
+                        f'Document Excerpt:\n"""\n{work_items[0]["text"]}\n"""\n\n{instruction}',
+                    )
+
+                total_schema_chunks = len(work_items)
+                self._log(
+                    "Phase 3b: Deep Extraction",
+                    f"[{s_idx}/{total_schemas_with_work}] Extracting schema '{s_meta.qualified_name}' "
+                    f"across {total_schema_chunks} relevant chunk(s) "
+                    f"(batch_size={single_batch_size}, max_new_tokens={effective_max_tokens})...",
+                )
+
+                work_meta_by_id = {w["id"]: w for w in work_items}
+                prism_inputs = [{"id": w["id"], "text": w["text"]} for w in work_items]
+                schema_start_ts = time.time()
+                schema_done_chunks = 0
+                handled_single_ids: Set[str] = set()
+
+                def _on_extract_batch_start(
+                    batch_idx: int,
+                    total_batches: int,
+                    batch_records: List[Any],
+                    _s_idx: int = s_idx,
+                    _meta: SchemaMeta = s_meta,
+                ) -> None:
+                    self._log(
+                        "Phase 3b: Deep Extraction",
+                        f"[{_s_idx}/{total_schemas_with_work} '{_meta.name}'] "
+                        f"Batch {batch_idx + 1}/{total_batches} starting (batch_size={len(batch_records)} chunk(s))...",
+                    )
+
+                def _on_chunk_done(
+                    annotated_chunk: Dict[str, Any],
+                    _s_idx: int = s_idx,
+                    _total_chunks: int = total_schema_chunks,
+                    _meta: SchemaMeta = s_meta,
+                    _lookup: Dict[str, Dict[str, Any]] = work_meta_by_id,
+                    _seen_ids: Set[str] = handled_single_ids,
+                ) -> None:
+                    nonlocal schema_done_chunks
+                    rec_id = str(annotated_chunk.get("record_id") or annotated_chunk.get("id") or "")
+                    w_info = _lookup.get(rec_id, {})
+                    c_doc_id = w_info.get("doc_id")
+                    c_idx = w_info.get("chunk_idx")
+                    if c_doc_id is None or c_idx is None:
+                        return
+                    with self._state_lock:
+                        if rec_id in _seen_ids:
+                            return
+                        _seen_ids.add(rec_id)
+
+                    parsed_items = annotated_chunk.get("parsed_items") or annotated_chunk.get("extracted_items") or []
+                    valid_models: List[BaseModel] = []
+                    for m in parsed_items:
+                        if isinstance(m, BaseModel) and has_extracted_content(m):
+                            valid_models.append(m)
+                        elif isinstance(m, dict) and m:
+                            try:
+                                coerced = _meta.schema_cls.model_validate(m)
+                                if has_extracted_content(coerced):
+                                    valid_models.append(coerced)
+                            except Exception:
+                                pass
+                    merged_chunk_inst = (
+                        merge_pydantic_instances(valid_models, _meta.schema_cls)
+                        if valid_models
+                        else None
+                    )
+                    self.tracker.save_chunk_result(c_doc_id, _meta, int(c_idx), merged_chunk_inst)
+
+                    key = (c_doc_id, _meta.qualified_name)
+                    should_finalize = False
+                    with self._state_lock:
+                        if merged_chunk_inst is not None:
+                            extracted_chunk_models[key][int(c_idx)] = merged_chunk_inst
+                        remaining_doc_schema_chunks[key] = max(0, remaining_doc_schema_chunks.get(key, 1) - 1)
+                        if remaining_doc_schema_chunks[key] == 0 and not dry_run:
+                            should_finalize = True
+                        schema_done_chunks += 1
+                        cur_done = schema_done_chunks
+
+                    elapsed = max(0.001, time.time() - schema_start_ts)
+                    rate = cur_done / elapsed
+                    rem = max(0, _total_chunks - cur_done)
+                    eta_s = int(rem / rate) if rate > 0 else 0
+                    pct = (100.0 * cur_done) / max(1, _total_chunks)
+                    state_str = "populated" if merged_chunk_inst is not None else "empty"
+                    self._log(
+                        "Phase 3b: Deep Extraction",
+                        f"[{_s_idx}/{total_schemas_with_work} '{_meta.name}' | "
+                        f"Chunk {cur_done}/{_total_chunks} ({pct:.1f}%) | "
+                        f"{rate:.2f} ch/s | ETA {eta_s}s] "
+                        f"Doc '{c_doc_id}' chunk #{c_idx} ({state_str})",
+                    )
+
+                    if should_finalize:
+                        _finalize_doc_schema_if_ready(c_doc_id, _meta)
+
+                single_ret = self.prism.run(
+                    input_data=prism_inputs,
+                    id_column="id",
+                    text_column="text",
+                    task="extract",
+                    schema_cls=s_meta.schema_cls,
+                    prompt_template=STAGE5_USER_PROMPT_TEMPLATE,
+                    system_prompt=sys_prompt,
+                    instruction=instruction,
+                    max_new_tokens=effective_max_tokens,
+                    temperature=self.temperature,
+                    repetition_penalty=self.repetition_penalty,
+                    batch_size=single_batch_size,
+                    chunk=False,
+                    as_array=False,
+                    constrain_json=self.constrain_json,
+                    dedup=False,
+                    dry_run=dry_run,
+                    on_batch_start=_on_extract_batch_start,
+                    on_chunk_processed=_on_chunk_done,
+                )
+                if not dry_run and single_ret:
+                    for r_item in single_ret:
+                        if isinstance(r_item, dict):
+                            _on_chunk_done(r_item)
+
+            if dry_run:
+                continue
+
+            # Pass 3c: Finalize any completed (doc_id, SchemaMeta) pairs not yet written
             for doc_id, pending_list in doc_pending_schemas.items():
                 for s_meta in pending_list:
                     if remaining_doc_schema_chunks.get((doc_id, s_meta.qualified_name), 0) == 0:
                         _finalize_doc_schema_if_ready(doc_id, s_meta)
 
-        # Pass 3b (Part 1): Fixed Static Unified Envelope Multi-Schema Extraction
-        active_bundle_indices = sorted(k for k, v in static_bundle_queues.items() if v)
-        total_unified_bundles = len(active_bundle_indices)
-        for run_pos, b_i in enumerate(active_bundle_indices, start=1):
-            bundle_work_items = static_bundle_queues[b_i]
-            bundle_schemas = static_bundles[b_i]
-            envelope_cls, field_to_schema = build_unified_envelope_model(bundle_schemas, bundle_index=b_i + 1)
-            sys_prompt = build_unified_extraction_prompt(field_to_schema)
-            schema_names_str = ", ".join(f"`{s.name}`" for s in bundle_schemas)
-            instruction = (
-                f"Extract ONLY explicitly stated factual fields matching ({schema_names_str}) "
-                f"into a single sparse JSON object. Omit any unmentioned fields or absent domain schemas "
-                f"(return `{{}}` if none apply)."
-            )
-
-            # Sort work items by word count so similar-length chunks batch together with minimal padding
-            sorted_work_items = sorted(bundle_work_items, key=lambda w: len(w["text"].split()))
-            effective_max_tokens = _compute_adaptive_max_new_tokens(sorted_work_items, len(bundle_schemas))
-            bundle_sys_tokens = estimate_tokens(sys_prompt)
-            bundle_batch_size = resolve_stage5_batch_size(
-                requested_batch_size=self.batch_size,
-                model=getattr(self.prism, "model", None),
-                device=getattr(self.prism, "device", self.device),
-                items=sorted_work_items,
-                sys_prompt_tokens=bundle_sys_tokens,
-                max_new_tokens=effective_max_tokens,
-                max_batch_size=24,
-            )
-
-            self._maybe_save_payload(
-                f"unified_envelope_bundle_{b_i + 1}",
-                sys_prompt,
-                f'Document Excerpt:\n"""\n{sorted_work_items[0]["text"]}\n"""\n\n{instruction}',
-            )
-
-            total_bundle_chunks = len(sorted_work_items)
-            bundle_label = "+".join(s.name for s in bundle_schemas)
-            self._log(
-                "Phase 3b: Unified Extraction",
-                f"[Static Bundle {run_pos}/{total_unified_bundles}] Extracting {len(bundle_schemas)} schemas "
-                f"({bundle_label}) across {total_bundle_chunks} chunk(s) "
-                f"(batch_size={bundle_batch_size}, max_new_tokens={effective_max_tokens})...",
-            )
-
-            work_meta_by_id = {w["id"]: w for w in sorted_work_items}
-            prism_inputs = [{"id": w["id"], "text": w["text"]} for w in sorted_work_items]
-            bundle_start_ts = time.time()
-            bundle_done_chunks = 0
-
-            def _on_unified_batch_start(
-                batch_idx: int,
-                total_batches: int,
-                batch_records: List[Any],
-                _pos: int = run_pos,
-                _label: str = bundle_label,
-            ) -> None:
-                self._log(
-                    "Phase 3b: Unified Extraction",
-                    f"[Static Bundle {_pos}/{total_unified_bundles} '{_label}'] "
-                    f"Batch {batch_idx + 1}/{total_batches} starting (batch_size={len(batch_records)} chunk(s))...",
-                )
-
-            def _on_unified_chunk_done(
-                annotated_chunk: Dict[str, Any],
-                _pos: int = run_pos,
-                _total_chunks: int = total_bundle_chunks,
-                _field_map: Dict[str, SchemaMeta] = field_to_schema,
-                _lookup: Dict[str, Dict[str, Any]] = work_meta_by_id,
-            ) -> None:
-                nonlocal bundle_done_chunks
-                rec_id = str(annotated_chunk.get("record_id") or annotated_chunk.get("id") or "")
-                w_info = _lookup.get(rec_id, {})
-                c_doc_id = w_info.get("doc_id")
-                c_idx = w_info.get("chunk_idx")
-                active_qnames: Set[str] = w_info.get("active_qnames", set())
-                parsed_items = annotated_chunk.get("parsed_items", [])
-                if c_doc_id is None or c_idx is None:
-                    return
-                valid_envelopes = [m for m in parsed_items if isinstance(m, BaseModel)]
-
-                populated_schema_names: List[str] = []
-                ready_to_finalize: List[SchemaMeta] = []
-
-                for f_name, s_meta in _field_map.items():
-                    if s_meta.qualified_name not in active_qnames:
-                        continue
-                    sub_instances: List[BaseModel] = []
-                    for env_m in valid_envelopes:
-                        sub_val = getattr(env_m, f_name, None)
-                        if isinstance(sub_val, BaseModel) and has_extracted_content(sub_val):
-                            sub_instances.append(sub_val)
-                    merged_sub_inst = (
-                        merge_pydantic_instances(sub_instances, s_meta.schema_cls)
-                        if sub_instances
-                        else None
-                    )
-                    self.tracker.save_chunk_result(c_doc_id, s_meta, c_idx, merged_sub_inst)
-                    key = (c_doc_id, s_meta.qualified_name)
-                    with self._state_lock:
-                        if merged_sub_inst is not None:
-                            extracted_chunk_models[key].append(merged_sub_inst)
-                            populated_schema_names.append(s_meta.name)
-                        remaining_doc_schema_chunks[key] = max(0, remaining_doc_schema_chunks.get(key, 1) - 1)
-                        if remaining_doc_schema_chunks[key] == 0 and not dry_run:
-                            ready_to_finalize.append(s_meta)
-
-                with self._state_lock:
-                    bundle_done_chunks += 1
-                    cur_done = bundle_done_chunks
-
-                elapsed = max(0.001, time.time() - bundle_start_ts)
-                rate = cur_done / elapsed
-                rem = max(0, _total_chunks - cur_done)
-                eta_s = int(rem / rate) if rate > 0 else 0
-                pct = (100.0 * cur_done) / max(1, _total_chunks)
-                pop_summary = (
-                    f"populated: {', '.join(populated_schema_names)}"
-                    if populated_schema_names
-                    else f"0/{len(active_qnames)} populated"
-                )
-                self._log(
-                    "Phase 3b: Unified Extraction",
-                    f"[Static Bundle {_pos}/{total_unified_bundles} | "
-                    f"Chunk {cur_done}/{_total_chunks} ({pct:.1f}%) | "
-                    f"{rate:.2f} ch/s | ETA {eta_s}s] "
-                    f"Doc '{c_doc_id}' chunk #{c_idx} ({pop_summary})",
-                )
-
-                for s_meta in ready_to_finalize:
-                    _finalize_doc_schema_if_ready(c_doc_id, s_meta)
-
-            self.prism.run(
-                input_data=prism_inputs,
-                id_column="id",
-                text_column="text",
-                task="extract",
-                schema_cls=envelope_cls,
-                prompt_template=STAGE5_USER_PROMPT_TEMPLATE,
-                system_prompt=sys_prompt,
-                instruction=instruction,
-                max_new_tokens=effective_max_tokens,
-                temperature=self.temperature,
-                repetition_penalty=self.repetition_penalty,
-                batch_size=bundle_batch_size,
-                chunk=False,
-                as_array=False,
-                constrain_json=self.constrain_json,
-                dedup=False,
-                dry_run=dry_run,
-                on_batch_start=_on_unified_batch_start,
-                on_chunk_processed=_on_unified_chunk_done,
-            )
-
-        # Pass 3b (Part 2): Targeted Single-Schema Deep Extraction
-        total_schemas_with_work = len(schema_work_queues)
-        for s_idx, (qname, work_items) in enumerate(schema_work_queues.items(), start=1):
-            s_meta = schema_by_qname[qname]
-            sys_prompt = build_extraction_prompt(s_meta.schema_cls)
-            instruction = (
-                f"Extract ONLY explicitly stated factual fields matching `{s_meta.name}` "
-                f"into a single sparse JSON object. Omit any unmentioned or null fields (return `{{}}` if none apply)."
-            )
-
-            sorted_work_items = sorted(work_items, key=lambda w: len(w["text"].split()))
-            effective_max_tokens = _compute_adaptive_max_new_tokens(sorted_work_items, 1)
-            single_sys_tokens = estimate_tokens(sys_prompt)
-            single_batch_size = resolve_stage5_batch_size(
-                requested_batch_size=self.batch_size,
-                model=getattr(self.prism, "model", None),
-                device=getattr(self.prism, "device", self.device),
-                items=sorted_work_items,
-                sys_prompt_tokens=single_sys_tokens,
-                max_new_tokens=effective_max_tokens,
-                max_batch_size=28,
-            )
-
-            if sorted_work_items:
-                self._maybe_save_payload(
-                    s_meta.name,
-                    sys_prompt,
-                    f'Document Excerpt:\n"""\n{sorted_work_items[0]["text"]}\n"""\n\n{instruction}',
-                )
-
-            total_schema_chunks = len(sorted_work_items)
-            self._log(
-                "Phase 3b: Deep Extraction",
-                f"[{s_idx}/{total_schemas_with_work}] Extracting schema '{s_meta.qualified_name}' "
-                f"across {total_schema_chunks} relevant chunk(s) "
-                f"(batch_size={single_batch_size}, max_new_tokens={effective_max_tokens})...",
-            )
-
-            work_meta_by_id = {w["id"]: w for w in sorted_work_items}
-            prism_inputs = [{"id": w["id"], "text": w["text"]} for w in sorted_work_items]
-            schema_start_ts = time.time()
-            schema_done_chunks = 0
-
-            def _on_extract_batch_start(
-                batch_idx: int,
-                total_batches: int,
-                batch_records: List[Any],
-                _s_idx: int = s_idx,
-                _meta: SchemaMeta = s_meta,
-            ) -> None:
-                self._log(
-                    "Phase 3b: Deep Extraction",
-                    f"[{_s_idx}/{total_schemas_with_work} '{_meta.name}'] "
-                    f"Batch {batch_idx + 1}/{total_batches} starting (batch_size={len(batch_records)} chunk(s))...",
-                )
-
-            def _on_chunk_done(
-                annotated_chunk: Dict[str, Any],
-                _s_idx: int = s_idx,
-                _total_chunks: int = total_schema_chunks,
-                _meta: SchemaMeta = s_meta,
-                _lookup: Dict[str, Dict[str, Any]] = work_meta_by_id,
-            ) -> None:
-                nonlocal schema_done_chunks
-                rec_id = str(annotated_chunk.get("record_id") or annotated_chunk.get("id") or "")
-                w_info = _lookup.get(rec_id, {})
-                c_doc_id = w_info.get("doc_id")
-                c_idx = w_info.get("chunk_idx")
-                parsed_items = annotated_chunk.get("parsed_items", [])
-                if c_doc_id is None or c_idx is None:
-                    return
-                valid_models = [
-                    m for m in parsed_items
-                    if isinstance(m, BaseModel) and has_extracted_content(m)
-                ]
-                merged_chunk_inst = (
-                    merge_pydantic_instances(valid_models, _meta.schema_cls)
-                    if valid_models
-                    else None
-                )
-                self.tracker.save_chunk_result(c_doc_id, _meta, c_idx, merged_chunk_inst)
-
-                key = (c_doc_id, _meta.qualified_name)
-                should_finalize = False
-                with self._state_lock:
-                    if merged_chunk_inst is not None:
-                        extracted_chunk_models[key].append(merged_chunk_inst)
-                    remaining_doc_schema_chunks[key] = max(0, remaining_doc_schema_chunks.get(key, 1) - 1)
-                    if remaining_doc_schema_chunks[key] == 0 and not dry_run:
-                        should_finalize = True
-                    schema_done_chunks += 1
-                    cur_done = schema_done_chunks
-
-                elapsed = max(0.001, time.time() - schema_start_ts)
-                rate = cur_done / elapsed
-                rem = max(0, _total_chunks - cur_done)
-                eta_s = int(rem / rate) if rate > 0 else 0
-                pct = (100.0 * cur_done) / max(1, _total_chunks)
-                state_str = "populated" if merged_chunk_inst is not None else "empty"
-                self._log(
-                    "Phase 3b: Deep Extraction",
-                    f"[{_s_idx}/{total_schemas_with_work} '{_meta.name}' | "
-                    f"Chunk {cur_done}/{_total_chunks} ({pct:.1f}%) | "
-                    f"{rate:.2f} ch/s | ETA {eta_s}s] "
-                    f"Doc '{c_doc_id}' chunk #{c_idx} ({state_str})",
-                )
-
-                if should_finalize:
-                    _finalize_doc_schema_if_ready(c_doc_id, _meta)
-
-            self.prism.run(
-                input_data=prism_inputs,
-                id_column="id",
-                text_column="text",
-                task="extract",
-                schema_cls=s_meta.schema_cls,
-                prompt_template=STAGE5_USER_PROMPT_TEMPLATE,
-                system_prompt=sys_prompt,
-                instruction=instruction,
-                max_new_tokens=effective_max_tokens,
-                temperature=self.temperature,
-                repetition_penalty=self.repetition_penalty,
-                batch_size=single_batch_size,
-                chunk=False,
-                as_array=False,
-                constrain_json=self.constrain_json,
-                dedup=False,
-                dry_run=dry_run,
-                on_batch_start=_on_extract_batch_start,
-                on_chunk_processed=_on_chunk_done,
-            )
-
         if dry_run:
             self._log("Phase 3: Dry Run", "Dry run complete; skipping consolidation and file writes.")
             return
 
-        # Pass 3c: Final sweep for any remaining (doc_id, SchemaMeta) pairs not already finalized in streaming callback
-        for doc_id, pending_list in doc_pending_schemas.items():
-            for s_meta in pending_list:
-                remaining_doc_schema_chunks[(doc_id, s_meta.qualified_name)] = 0
-                _finalize_doc_schema_if_ready(doc_id, s_meta)
-
         self._log(
             "Phase 3c: Consolidation",
-            f"Consolidated {consolidated_count} (document, schema) output(s) "
-            f"({non_empty_count} populated with verbatim data).",
+            f"Consolidated {total_consolidated_count} (document, schema) output(s) "
+            f"({total_non_empty_count} populated with verbatim data).",
         )
 
     def run(
@@ -2108,85 +2233,87 @@ class SemanticPrismStage5Pipeline:
           - Phase 3: Batched Triage, Extraction & Verbatim Consolidation
           - Phase 4: Relational & Consolidated Wide-Table Aggregation
         """
-        source_texts: Dict[str, str] = {}
         try:
-            documents = load_input_documents(
-                input_source=input_source,
-                id_column=id_column,
-                text_column=text_column,
-                limit=limit,
-            )
-            source_texts = {str(d["id"]): str(d["text"]) for d in documents}
-            self._log("Phase 2: Corpus Loader", f"Loaded {len(documents)} document(s) from '{input_source}'.")
-        except Exception as e:
-            if not skip_extraction:
-                raise
-            logger.warning(f"Could not load source documents for aggregation ({e}); proceeding without source_text.")
-            documents = []
-
-        target_schemas: List[SchemaMeta] = []
-        if not skip_extraction:
+            source_texts: Dict[str, str] = {}
             try:
-                target_schemas = self.resolve_target_schemas()
-            except (FileNotFoundError, ValueError) as e:
-                if dry_run:
-                    self._log(
-                        "Phase 1: Schema Discovery (Dry Run)",
-                        f"Schema path '{self.schema_path}' not yet generated ({e}); dry-run verified pipeline & corpus setup.",
-                    )
-                    target_schemas = []
-                else:
+                documents = load_input_documents(
+                    input_source=input_source,
+                    id_column=id_column,
+                    text_column=text_column,
+                    limit=limit,
+                )
+                source_texts = {str(d["id"]): str(d["text"]) for d in documents}
+                self._log("Phase 2: Corpus Loader", f"Loaded {len(documents)} document(s) from '{input_source}'.")
+            except Exception as e:
+                if not skip_extraction:
                     raise
+                logger.warning(f"Could not load source documents for aggregation ({e}); proceeding without source_text.")
+                documents = []
 
-            if target_schemas:
+            target_schemas: List[SchemaMeta] = []
+            if not skip_extraction:
                 try:
-                    self.run_extraction(
-                        documents=documents,
-                        target_schemas=target_schemas,
-                        dry_run=dry_run,
-                    )
-                finally:
-                    if self.manage_vram and (
-                        getattr(self.prism, "engine", None) is not None
-                        or getattr(self.prism, "model", None) is not None
-                    ):
-                        self.prism.engine = None
-                        self.prism.model = None
-                        self.prism.tokenizer = None
-                        clear_device_memory()
-                        self._log("VRAM Management", "Unloaded LLM and cleared device memory.")
+                    target_schemas = self.resolve_target_schemas()
+                except (FileNotFoundError, ValueError) as e:
+                    if dry_run:
+                        self._log(
+                            "Phase 1: Schema Discovery (Dry Run)",
+                            f"Schema path '{self.schema_path}' not yet generated ({e}); dry-run verified pipeline & corpus setup.",
+                        )
+                        target_schemas = []
+                    else:
+                        raise
 
-        agg_summary: Dict[str, Any] = {}
-        if not skip_aggregation and not dry_run:
-            allowed_docs: Optional[Set[str]] = (
-                {sanitize_filename(str(d["id"])) for d in documents} | {str(d["id"]) for d in documents}
-                if documents
-                else None
-            )
-            allowed_sch: Optional[Set[Tuple[str, str]]] = (
-                {(s.module_name, s.name) for s in target_schemas}
-                if target_schemas
-                else None
-            )
-            aggregator = DataAggregator(
-                extracts_dir=self.extracts_dir,
-                tables_dir=self.tables_dir,
-                generate_csv=self.generate_csv,
-                generate_sqlite=self.generate_sqlite,
-                generate_parquet=self.generate_parquet,
-                db_filename=self.db_filename,
-                multi_table_relational=self.multi_table_relational,
-                consolidated_wide_table=self.consolidated_wide_table,
-                wide_table_name=self.wide_table_name,
-                include_source_text=self.include_source_text,
-                drop_empty_records=self.drop_empty_records,
-                drop_empty_tables=self.drop_empty_tables,
-                print_checkpoints=self.print_checkpoints,
-                allowed_doc_ids=allowed_docs,
-                allowed_schemas=allowed_sch,
-            )
-            agg_summary = aggregator.run(source_texts=source_texts)
+                if target_schemas:
+                    try:
+                        self.run_extraction(
+                            documents=documents,
+                            target_schemas=target_schemas,
+                            dry_run=dry_run,
+                        )
+                    finally:
+                        if self.manage_vram and (
+                            getattr(self.prism, "engine", None) is not None
+                            or getattr(self.prism, "model", None) is not None
+                        ):
+                            self.prism.engine = None
+                            self.prism.model = None
+                            self.prism.tokenizer = None
+                            clear_device_memory()
+                            self._log("VRAM Management", "Unloaded LLM and cleared device memory.")
 
-        self._log("Stage 5 Complete", f"Outputs saved under '{self.stage5_dir}'.")
-        self.tracker.close()
-        return agg_summary
+            agg_summary: Dict[str, Any] = {}
+            if not skip_aggregation and not dry_run:
+                allowed_docs: Optional[Set[str]] = (
+                    {sanitize_filename(str(d["id"])) for d in documents} | {str(d["id"]) for d in documents}
+                    if documents
+                    else None
+                )
+                allowed_sch: Optional[Set[Tuple[str, str]]] = (
+                    {(s.module_name, s.name) for s in target_schemas}
+                    if target_schemas
+                    else None
+                )
+                aggregator = DataAggregator(
+                    extracts_dir=self.extracts_dir,
+                    tables_dir=self.tables_dir,
+                    generate_csv=self.generate_csv,
+                    generate_sqlite=self.generate_sqlite,
+                    generate_parquet=self.generate_parquet,
+                    db_filename=self.db_filename,
+                    multi_table_relational=self.multi_table_relational,
+                    consolidated_wide_table=self.consolidated_wide_table,
+                    wide_table_name=self.wide_table_name,
+                    include_source_text=self.include_source_text,
+                    drop_empty_records=self.drop_empty_records,
+                    drop_empty_tables=self.drop_empty_tables,
+                    print_checkpoints=self.print_checkpoints,
+                    allowed_doc_ids=allowed_docs,
+                    allowed_schemas=allowed_sch,
+                )
+                agg_summary = aggregator.run(source_texts=source_texts)
+
+            self._log("Stage 5 Complete", f"Outputs saved under '{self.stage5_dir}'.")
+            return agg_summary
+        finally:
+            self.tracker.close()

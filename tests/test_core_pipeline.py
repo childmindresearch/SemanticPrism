@@ -989,6 +989,202 @@ class TestGalaxy3DGraphNetworkOverlay(unittest.TestCase):
             self.assertIn("THREE.LineSegments", html_text)
 
 
+class TestStage5ProcessRestartAndChunkOrderResume(unittest.TestCase):
+    def test_cross_process_pythonhashseed_resume_and_legacy_hash_compat(self):
+        """
+        Verifies that dynamically loaded schemas containing Enums and nested BaseModels
+        produce identical `v2:` schema hashes across separate Python processes with
+        different `PYTHONHASHSEED` values, while keeping legacy salted hashes valid and
+        self-healing corrupted 0-byte extraction JSON files.
+        """
+        import os
+        import sqlite3
+        import subprocess
+        import sys
+
+        schema_code = (
+            "from enum import Enum\n"
+            "from typing import List, Optional\n"
+            "from pydantic import BaseModel\n\n"
+            "class MoodPolarity(str, Enum):\n"
+            "    EUTHYMIC = 'euthymic'\n"
+            "    DEPRESSED = 'depressed'\n\n"
+            "class SymptomNote(BaseModel):\n"
+            "    symptom: Optional[str] = None\n\n"
+            "class ClinicalStatus(BaseModel):\n"
+            "    mood: Optional[MoodPolarity] = None\n"
+            "    notes: Optional[List[SymptomNote]] = None\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schema_file = root / "master_ontology.py"
+            schema_file.write_text(schema_code, encoding="utf-8")
+            extracts_dir = root / "05_mapping" / "extracts"
+
+            sub_script = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "from src.mapping.schemas import load_schemas_from_file\n"
+                "from src.mapping.pipeline import ResumeTracker, _compute_schema_hash\n"
+                "mode = sys.argv[1]\n"
+                "schema_file = Path(sys.argv[2])\n"
+                "extracts_dir = Path(sys.argv[3])\n"
+                "metas = [m for m in load_schemas_from_file(schema_file) if m.name == 'ClinicalStatus']\n"
+                "meta = metas[0]\n"
+                "h = _compute_schema_hash(meta)\n"
+                "tracker = ResumeTracker(extracts_dir, mode='skip')\n"
+                "if mode == 'save':\n"
+                "    tracker.save_extraction('doc_restart_1', meta, {'mood': 'euthymic', 'notes': [{'symptom': 'calm'}]})\n"
+                "    done = tracker.is_schema_completed('doc_restart_1', meta)\n"
+                "else:\n"
+                "    done = tracker.is_schema_completed('doc_restart_1', meta)\n"
+                "tracker.close()\n"
+                "print(json.dumps({'hash': h, 'completed': done}))\n"
+            )
+
+            repo_root = str(Path(__file__).resolve().parents[1])
+            env_a = dict(os.environ, PYTHONHASHSEED="101", PYTHONPATH=repo_root)
+            env_b = dict(os.environ, PYTHONHASHSEED="909", PYTHONPATH=repo_root)
+
+            proc_a = subprocess.run(
+                [sys.executable, "-c", sub_script, "save", str(schema_file), str(extracts_dir)],
+                cwd=repo_root,
+                env=env_a,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res_a = json.loads(proc_a.stdout.strip().splitlines()[-1])
+
+            proc_b = subprocess.run(
+                [sys.executable, "-c", sub_script, "check", str(schema_file), str(extracts_dir)],
+                cwd=repo_root,
+                env=env_b,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res_b = json.loads(proc_b.stdout.strip().splitlines()[-1])
+
+            self.assertTrue(res_a["hash"].startswith("v2:"))
+            self.assertEqual(res_a["hash"], res_b["hash"])
+            self.assertTrue(res_a["completed"])
+            self.assertTrue(res_b["completed"])
+
+            # Verify legacy unprefixed 16-hex salted hashes from older active runs remain valid
+            from src.mapping.schemas import load_schemas_from_file
+            from src.mapping.pipeline import ResumeTracker
+
+            meta = [m for m in load_schemas_from_file(schema_file) if m.name == "ClinicalStatus"][0]
+            db_path = extracts_dir.parent / "extraction_state.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "UPDATE completed_doc_schemas SET schema_hash = ? WHERE doc_id = ?",
+                ("6bc5c9b9b3c0b1ae", "doc_restart_1"),
+            )
+            conn.commit()
+            conn.close()
+
+            tracker_legacy = ResumeTracker(extracts_dir, mode="skip")
+            self.assertTrue(tracker_legacy.is_schema_completed("doc_restart_1", meta))
+            out_json = tracker_legacy.get_output_file("doc_restart_1", meta)
+            tracker_legacy.close()
+
+            # Verify truncated 0-byte JSON output files self-heal by invalidating completion
+            out_json.write_text("", encoding="utf-8")
+            tracker_corrupt = ResumeTracker(extracts_dir, mode="skip")
+            self.assertFalse(tracker_corrupt.is_schema_completed("doc_restart_1", meta))
+            tracker_corrupt.close()
+
+    def test_multichunk_resume_preserves_chunk_index_order_and_prunes_sqlite_chunks(self):
+        """
+        Verifies that when a later chunk (`chunk #1`) was already cached in `schema_chunks`
+        before an interruption and `chunk #0` is extracted on resume, consolidation merges
+        strictly in `(chunk #0 -> chunk #1)` order and prunes finalized `schema_chunks` rows.
+        """
+        import sqlite3
+        from typing import List, Optional
+        from unittest.mock import patch
+        from pydantic import BaseModel
+        from src.mapping.schemas import SchemaMeta
+        from src.mapping.pipeline import SemanticPrismStage5Pipeline
+
+        class NarrativeSummary(BaseModel):
+            primary_diagnosis: Optional[str] = None
+            findings: Optional[List[str]] = None
+
+        meta = SchemaMeta(
+            name="NarrativeSummary",
+            schema_cls=NarrativeSummary,
+            source_file=Path("master_ontology.py"),
+            module_name="master_ontology",
+            is_top_level=True,
+            is_child=False,
+            referenced_models=set(),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = SemanticPrismStage5Pipeline(
+                schema_path=Path(tmp),
+                outputs_dir=Path(tmp),
+                chunk_size_words=50,
+                chunk_overlap_words=0,
+                enable_triage=False,
+                print_checkpoints=False,
+            )
+
+            # Pre-populate cached result for chunk #1 (simulating an interrupted prior run)
+            tail_inst = NarrativeSummary(primary_diagnosis="TAIL_DIAGNOSIS_CHUNK_1", findings=["tail_finding"])
+            pipe.tracker.save_chunk_result("doc_multi", meta, chunk_idx=1, instance=tail_inst)
+
+            # Craft a 2-chunk document (~80 words -> chunk #0 = 50 words, chunk #1 = 30 words)
+            doc_text = ("opening_word " * 50) + ("closing_word " * 30)
+
+            def _fake_prism_run(*, input_data, on_chunk_processed=None, **kwargs):
+                results = []
+                for item in input_data:
+                    rec = {
+                        "record_id": item["id"],
+                        "id": item["id"],
+                        "parsed_items": [
+                            {"primary_diagnosis": "OPENING_DIAGNOSIS_CHUNK_0", "findings": ["opening_finding"]}
+                        ],
+                    }
+                    if on_chunk_processed is not None:
+                        on_chunk_processed(rec)
+                    results.append(rec)
+                return results
+
+            with patch.object(pipe, "_ensure_engine_loaded", return_value=None), patch.object(
+                pipe.prism, "run", side_effect=_fake_prism_run
+            ) as mock_run:
+                pipe.run_extraction([{"id": "doc_multi", "text": doc_text}], [meta], dry_run=False)
+                # Only chunk #0 should have been sent to PrismRunner; chunk #1 was resumed from SQLite
+                self.assertEqual(mock_run.call_count, 1)
+                sent_inputs = mock_run.call_args.kwargs["input_data"]
+                self.assertEqual(len(sent_inputs), 1)
+                self.assertIn("::chunk_0::", sent_inputs[0]["id"])
+
+            out_file = pipe.tracker.get_output_file("doc_multi", meta)
+            self.assertTrue(out_file.is_file())
+            consolidated = json.loads(out_file.read_text(encoding="utf-8"))
+
+            # Scalar `primary_diagnosis` MUST come from chunk #0, and `findings` MUST be ordered [chunk #0, chunk #1]
+            self.assertEqual(consolidated["primary_diagnosis"], "OPENING_DIAGNOSIS_CHUNK_0")
+            self.assertEqual(consolidated["findings"], ["opening_finding", "tail_finding"])
+
+            # Finalized `schema_chunks` rows for ("doc_multi", meta.qualified_name) should be pruned
+            pipe.tracker.close()
+            conn = sqlite3.connect(str(pipe.tracker.db_path))
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM schema_chunks WHERE doc_id = ? AND qualified_name = ?",
+                ("doc_multi", meta.qualified_name),
+            ).fetchone()[0]
+            conn.close()
+            self.assertEqual(remaining, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

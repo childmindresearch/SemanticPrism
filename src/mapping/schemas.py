@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
+import hashlib
 import importlib.util
 import inspect
 import logging
@@ -365,7 +366,8 @@ def load_schemas_from_file(py_file: Path) -> List[SchemaMeta]:
     classifying each as `is_top_level` (root entity) or `is_child` (referenced inside another BaseModel).
     """
     module_name = py_file.stem
-    unique_mod_key = f"_sp5_schema_mod_{module_name}_{abs(hash(str(py_file.resolve())))}"
+    path_digest = hashlib.sha256(str(py_file.resolve()).encode("utf-8")).hexdigest()[:12]
+    unique_mod_key = f"_sp5_schema_mod_{module_name}_{path_digest}"
     spec = importlib.util.spec_from_file_location(unique_mod_key, py_file)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module spec from {py_file}")
