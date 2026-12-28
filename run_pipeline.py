@@ -721,12 +721,26 @@ def run_stage(
             if return_code != 0:
                 raise subprocess.CalledProcessError(return_code, cmd)
     except subprocess.CalledProcessError as err:
-        print(f"\n❌ CRITICAL ERROR in {script_name} (exit code {err.returncode})!", flush=True)
+        rc = err.returncode
+        sig_hint = ""
+        if rc < 0:
+            import signal as _signal
+            sig_num = -rc
+            try:
+                sig_name = _signal.Signals(sig_num).name
+            except Exception:
+                sig_name = f"SIG{sig_num}"
+            oom_note = " — killed by OS kernel, typically Out-Of-Memory (OOM)" if sig_num == 9 else ""
+            sig_hint = f" [{sig_name}{oom_note}]"
+        elif rc == 137:
+            sig_hint = " [SIGKILL (128+9) — killed by OS kernel, typically Out-Of-Memory (OOM)]"
+
         if recent_lines:
-            print("--- Last output lines from stage ---", flush=True)
+            print("\n--- Last output lines from stage ---", flush=True)
             for rl in recent_lines:
                 print(f"  {rl}", flush=True)
-            print(f"Full stage console log saved to: {stage_log_path}", flush=True)
+        print(f"\n❌ CRITICAL ERROR in {script_name} (exit code {rc}{sig_hint})!", flush=True)
+        print(f"Full stage console log saved to: {stage_log_path}", flush=True)
         print(f"Pipeline halted at {stage_desc}.", flush=True)
         sys.exit(1)
 

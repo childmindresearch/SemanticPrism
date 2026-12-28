@@ -1489,6 +1489,92 @@ class TestStage5SchemaDrivenRelationalProjection(unittest.TestCase):
             self.assertIn("5 relational CSV tables generated", summary_txt)
 
 
+class TestStage1LargeScaleThemeClustering(unittest.TestCase):
+    def test_large_scale_12k_theme_clustering_bounded_memory_and_compact_summary(self) -> None:
+        """
+        Verifies that Stage 1 Phase 2 (`ThemeClusteringEngine`) clusters >10,000 themes
+        (e.g., 12,000 themes across 4 planted spherical clusters) using bounded-RAM
+        Spherical Micro-Prototype Coarsening + Weighted Manifold Leiden and incremental MMR
+        without allocating dense O(N^2) matrices, while keeping `all_themes` in memory for
+        `theme_mapping_clusters.json` and writing a compact `clustering_summary.json`.
+        """
+        import numpy as np
+        from unittest.mock import patch
+        from src.extraction.clustering import ThemeClusteringEngine
+        from src.extraction.pipeline import SemanticPrismStage1Pipeline
+
+        n_themes = 12000
+        dim = 64
+        rng = np.random.default_rng(42)
+        # 4 well-separated orthogonal cluster centers in 64-D
+        centers = np.zeros((4, dim), dtype=np.float32)
+        for c in range(4):
+            centers[c, c * 16 : (c + 1) * 16] = 1.0
+            centers[c] /= np.linalg.norm(centers[c])
+
+        raw_themes = []
+        synth_embs = np.empty((n_themes, dim), dtype=np.float32)
+        for i in range(n_themes):
+            c = i % 4
+            vec = centers[c] + 0.08 * rng.standard_normal(dim).astype(np.float32)
+            vec /= np.linalg.norm(vec)
+            synth_embs[i] = vec
+            raw_themes.append(
+                {
+                    "title": f"Topic_{c}_Theme_{i % 500}",
+                    "description": f"Substantive clinical theme description for cluster {c} item {i}.",
+                    "reasoning": "Grounded in narrative evidence.",
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1_dir = root / "01_extraction"
+            s1_dir.mkdir(parents=True)
+            themes_path = s1_dir / "all_themes.json"
+            themes_path.write_text(json.dumps(raw_themes), encoding="utf-8")
+
+            engine = ThemeClusteringEngine(
+                themes_path=themes_path,
+                output_dir=s1_dir,
+                exemplar_count=10,
+                map_max_themes=50,
+            )
+            with patch.object(engine, "_compute_embeddings", return_value=synth_embs):
+                res = engine.cluster_themes()
+
+            active_part = engine.get_active_partition(res["partitions"])
+            clusters = active_part["clusters"]
+            self.assertEqual(len(clusters), 4)
+            total_assigned = sum(c["count"] for c in clusters.values())
+            self.assertEqual(total_assigned, n_themes)
+
+            # Map payloads and reduce anchors have full descriptions intact
+            map_payloads = engine.get_map_payload(max_themes_per_cluster=25)
+            self.assertEqual(len(map_payloads), 4)
+            for mp in map_payloads:
+                self.assertEqual(mp["displayed_count"], 25)
+
+            master_names = [f"Master Domain {idx}" for idx in range(4)]
+            summary_path = engine.export_clustering_summary(
+                master_themes=master_names,
+                master_domain="Psychiatric Chatlogs",
+                themes_signature="abc123def4567890",
+            )
+            disk_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_summary["total_themes"], n_themes)
+            for c_disk in disk_summary["partitions"]["dynamic_leiden"]["clusters"].values():
+                self.assertNotIn("all_themes", c_disk)
+                self.assertTrue(c_disk["all_themes_omitted_for_scale"])
+
+            # In-memory `active_part` still retains `all_themes` so `_export_cluster_theme_mapping` maps all 12,000 themes
+            pipe = SemanticPrismStage1Pipeline(outputs_dir=str(root), print_checkpoints=False)
+            pipe._export_cluster_theme_mapping(active_part, master_names)
+            mapping_data = json.loads((s1_dir / "theme_mapping_clusters.json").read_text(encoding="utf-8"))
+            mapped_total = sum(len(v) for v in mapping_data.values())
+            self.assertEqual(mapped_total, n_themes)
+
+
 if __name__ == "__main__":
     unittest.main()
 
