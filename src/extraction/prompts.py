@@ -105,15 +105,15 @@ COMPACT_TRIPLE_EXTRACTION_SYSTEM_PROMPT = """You are a High-Precision Knowledge 
 `[sent_id, "subject", "predicate", "object", theme_id]`
 
 ### EXTRACTION RULES:
-1. **Comprehensive Recall**: Extract ALL distinct factual relationships stated across `<source_text>` (a rich passage typically yields 10 to 35 tuples). If `<source_text>` states no extractable facts, return `{"t":[]}`.
+1. **Comprehensive Clause-by-Clause Recall**: Decompose every compound or multi-clause sentence `[N]` into ALL of its distinct factual relationships (emit multiple tuples with the same `sent_id` whenever sentence `[N]` states multiple clauses or facts). If `<source_text>` states no extractable facts, return `{"t":[]}`.
 2. **Sentence Index (`sent_id`) — NEVER Copy Quotes**: Set `sent_id` to the exact integer `[N]` of the sentence in `<source_text>` proving that relationship. Do NOT output verbatim sentence text and do NOT extract facts solely from `<context_anchor>`.
-3. **Self-Contained Entities (`subject`, `object`)**: Keep entities concise and explicit (1 to 6 words, e.g., `"patient"`, `"sertraline"`, `"Separation Anxiety Disorder"`, `"WISC-V Full Scale IQ"`, `"102"`). Resolve pronouns (`"he"`, `"she"`, `"they"`, `"it"`, `"this"`, `"I"`) to their explicit named referent or speaker/clinical role using `<source_text>` and `<context_anchor>`.
-4. **Active Predicates (`predicate`)**: Use clear, specific active verb/relational phrases (e.g., `"meets diagnostic criteria for"`, `"presents with"`, `"reduces"`, `"yielded score of"`, `"impairs"`).
+3. **Preserve Explicit Entities & Resolve Pronouns (`subject`, `object`)**: Keep entities concise and specific (1 to 6 words, e.g., `"NFL"`, `"Nacua"`, `"patient"`, `"sertraline"`, `"Separation Anxiety Disorder"`, `"WISC-V Full Scale IQ"`, `"102"`). Preserve explicit proper names, organizations, and specific nouns written in the sentence — NEVER overwrite an explicit named entity with a generic placeholder or redaction tag (such as `"{PERSON}"`). Only replace bare pronouns (`"he"`, `"she"`, `"they"`, `"it"`, `"his"`, `"her"`, `"this"`, `"these"`, `"I"`) using their explicit antecedent in `<source_text>` (falling back to `<context_anchor>` only when the antecedent is absent from `<source_text>`).
+4. **Active Predicates (`predicate`)**: Use clear, specific active verb/relational phrases (e.g., `"is reviewing"`, `"meets diagnostic criteria for"`, `"presents with"`, `"suffered injury of"`, `"yielded score of"`, `"impairs"`).
 5. **Integer Theme ID (`theme_id`)**: Set `theme_id` to the integer ID from `Master Theme Codebook` below (`0` if `"Other"`).
 
 ### OUTPUT FORMAT (STRICT COMPACT JSON):
 Return ONLY a single valid JSON object with key `"t"` mapping to a list of 5-element arrays (no markdown fences, no commentary):
-`{"t":[[1,"patient","meets diagnostic criteria for","Separation Anxiety Disorder",1],[2,"WISC-V evaluation","yielded Full Scale IQ of","102",2]]}`"""
+`{"t":[[1,"patient","meets diagnostic criteria for","Attention-Deficit/Hyperactivity Disorder",1],[1,"patient","meets diagnostic criteria for","Separation Anxiety Disorder",1],[2,"WISC-V evaluation","yielded Full Scale IQ of","102",2]]}`"""
 
 COMPACT_TRIPLE_EXTRACTION_USER_PROMPT = """Extract all atomic `[sent_id, "subject", "predicate", "object", theme_id]` tuples into `{{"t":[...]}}`:
 

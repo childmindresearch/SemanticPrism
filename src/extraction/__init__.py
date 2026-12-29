@@ -24,9 +24,11 @@ from src.extraction.schemas import (
     Theme,
     ThemeDiscoveryResult,
     TripleExtractionResult,
+    localize_triple_source_quote,
     resolve_compact_triples,
     salvage_partial_compact_triples,
     salvage_partial_triples,
+    strip_citation_artifacts,
 )
 
 __all__ = [
@@ -37,9 +39,11 @@ __all__ = [
     "RawTriple",
     "TripleExtractionResult",
     "CompactTripleExtractionResult",
+    "localize_triple_source_quote",
     "resolve_compact_triples",
     "salvage_partial_compact_triples",
     "salvage_partial_triples",
+    "strip_citation_artifacts",
     "THEME_DISCOVERY_SYSTEM_PROMPT",
     "THEME_DISCOVERY_USER_PROMPT",
     "CLUSTER_MAP_SYSTEM_PROMPT",

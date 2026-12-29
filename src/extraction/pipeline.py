@@ -70,9 +70,11 @@ from src.extraction.schemas import (
     Theme,
     ThemeDiscoveryResult,
     TripleExtractionResult,
+    localize_triple_source_quote,
     resolve_compact_triples,
     salvage_partial_compact_triples,
     salvage_partial_triples,
+    strip_citation_artifacts,
 )
 
 
@@ -1656,7 +1658,13 @@ class SemanticPrismStage1Pipeline:
         overlap_words = max(0, min(int(overlap_words), max_words // 3))
 
         norm_doc = re.sub(r"\r\n?", "\n", doc_text).strip()
-        raw_lines = [ln.strip() for ln in norm_doc.split("\n") if ln.strip()]
+        raw_lines = [
+            cleaned_ln
+            for ln in norm_doc.split("\n")
+            if ln.strip()
+            for cleaned_ln in (strip_citation_artifacts(ln),)
+            if cleaned_ln
+        ]
         if not raw_lines:
             return []
 
@@ -1729,12 +1737,21 @@ class SemanticPrismStage1Pipeline:
                 pw = pending_header_prefix.split()
                 raw_spans.append({"text": pending_header_prefix, "w_count": len(pw), "header": active_header})
 
-            # Coalesce ultra-short fragments (<35 chars, e.g. short Q&A replies) with adjacent span up to 48 words
+            # Coalesce ultra-short Q&A replies / orphan fragments (body < 20 chars or < 18 total chars,
+            # or <= 5-word reply immediately following a '?' prompt) while keeping standalone >= 20-char
+            # sentences distinct so each `[sid]` remains topically narrow.
             coalesced: List[Dict[str, Any]] = []
             idx_s = 0
             while idx_s < len(raw_spans):
                 cur = raw_spans[idx_s]
-                if len(cur["text"]) < 35:
+                cur_body = _SPEAKER_PREFIX_RE.sub("", cur["text"]).strip()
+                prev_is_question = bool(coalesced and coalesced[-1]["text"].rstrip().endswith("?"))
+                needs_coalesce = (
+                    len(cur["text"]) < 18
+                    or len(cur_body) < 20
+                    or (prev_is_question and len(cur_body.split()) <= 5)
+                )
+                if needs_coalesce:
                     if coalesced and coalesced[-1]["w_count"] + cur["w_count"] <= 48 and coalesced[-1]["header"] == cur["header"]:
                         coalesced[-1]["text"] = f"{coalesced[-1]['text']} {cur['text']}"
                         coalesced[-1]["w_count"] += cur["w_count"]
@@ -2563,19 +2580,29 @@ class SemanticPrismStage1Pipeline:
                     continue
             try:
                 triples_data = json.loads(fpath.read_text(encoding="utf-8"))
-                all_triples.extend(triples_data)
                 for t in triples_data:
-                    doc = t.get("source_document")
+                    if isinstance(t, dict) and t.get("source_quote"):
+                        t["source_quote"] = localize_triple_source_quote(
+                            str(t.get("source_quote", "")),
+                            t.get("subject", ""),
+                            t.get("predicate", ""),
+                            t.get("object", ""),
+                        )
+                    doc = t.get("source_document") if isinstance(t, dict) else None
                     if doc:
                         processed_docs.add(doc)
+                all_triples.extend(triples_data)
             except Exception as e:
                 print(f"Warning: Failed to load triplet file {fpath.name}: {e}")
 
         self.context.raw_triples = all_triples
         self.context.processed_documents = processed_docs
 
-        with open(self.out_dir / "original_triplets.json", "w", encoding="utf-8") as f:
+        orig_path = self.out_dir / "original_triplets.json"
+        tmp_orig_path = self.out_dir / "original_triplets.json.tmp"
+        with open(tmp_orig_path, "w", encoding="utf-8") as f:
             json.dump(all_triples, f, indent=2)
+        os.replace(tmp_orig_path, orig_path)
 
         counts = {doc: 0 for doc in processed_docs}
         for t in all_triples:

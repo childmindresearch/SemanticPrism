@@ -1806,6 +1806,93 @@ class TestStage1FastCompactTripleExtraction(unittest.TestCase):
             self.assertIn("Phase 3 Triple Model: Qwen/Qwen2.5-7B-Instruct", summary_txt)
             self.assertIn("Stratified Triple Docs: 6", summary_txt)
 
+    def test_cpu_clause_localization_eliminates_compound_sentence_bleed_and_citations(self) -> None:
+        """
+        Verifies that multi-clause compound sentences (and assistant citation tags like `【turn0news6】`)
+        are localized on CPU down to each triple's narrow supporting clause (`>= 15` chars) so unrelated
+        clauses never dilute Stage 2 `contextual_fidelity` or bleed into Stage 4 community quote blobs,
+        while preserving shared negation verbs (`denies`) on coordinated objects.
+        """
+        from src.extraction import (
+            SemanticPrismStage1Pipeline,
+            localize_triple_source_quote,
+            resolve_compact_triples,
+        )
+
+        compound_sent = (
+            "The NFL is reviewing these issues, and while Nacua has returned to practice "
+            "after a minor groin injury, his availability for the upcoming season opener "
+            "against the San Francisco 49ers remains uncertain. "
+            "\u3010turn0news6\u3011\u3010turn0news5\u3011\u3010turn0news3\u3011\u3010turn0news2\u3011"
+        )
+        sent_map = {1: compound_sent}
+        theme_id_map = {0: "Other", 1: "Legal Governance", 2: "Clinical Assessment"}
+        allowed_ci = {"other": "Other", "legal governance": "Legal Governance", "clinical assessment": "Clinical Assessment"}
+
+        tuples = [
+            [1, "NFL", "is reviewing", "issues regarding {PERSON}", 1],
+            [1, "Nacua", "has returned to", "practice", 0],
+            [1, "Nacua", "suffered from", "minor groin injury", 2],
+            [1, "{PERSON}", "suffered from", "minor groin injury", 2],
+            [1, "availability for upcoming season opener", "remains", "uncertain", 0],
+        ]
+        resolved = resolve_compact_triples(tuples, sent_map, theme_id_map, allowed_ci)
+        self.assertEqual(len(resolved), 5)
+
+        # 1. Clause 1 isolated cleanly (no groin injury, no 49ers, no citation brackets)
+        self.assertEqual(resolved[0].source_quote, "The NFL is reviewing these issues")
+        # 2. Clause 2a isolated cleanly (no NFL, no groin injury, no 49ers)
+        self.assertEqual(resolved[1].source_quote, "Nacua has returned to practice")
+        # 3. Clause 2b isolated cleanly for both named entity and `{PERSON}` subject
+        self.assertEqual(resolved[2].source_quote, "after a minor groin injury")
+        self.assertEqual(resolved[3].source_quote, "after a minor groin injury")
+        # 4. Clause 3 isolated cleanly (no NFL, no groin injury, no citation brackets)
+        self.assertEqual(
+            resolved[4].source_quote,
+            "his availability for the upcoming season opener against the San Francisco 49ers remains uncertain",
+        )
+        for tr in resolved:
+            self.assertNotIn("\u3010", tr.source_quote)
+            self.assertGreaterEqual(len(tr.source_quote), 15)
+
+        # 5. Clinical multi-clause vs. shared-verb negation preservation
+        neg_list = "The patient denies suicidal ideation, homicidal intent, and auditory hallucinations."
+        q_neg = localize_triple_source_quote(neg_list, "patient", "denies", "auditory hallucinations")
+        self.assertIn("denies", q_neg.lower())
+        self.assertIn("auditory hallucinations", q_neg.lower())
+
+        clin_compound = "He denies chest pain, though he reports severe morning headaches after starting sertraline."
+        self.assertEqual(
+            localize_triple_source_quote(clin_compound, "patient", "denies", "chest pain"),
+            "He denies chest pain",
+        )
+        q_headache = localize_triple_source_quote(clin_compound, "patient", "reports", "severe morning headaches")
+        self.assertIn("reports severe morning headaches", q_headache)
+        self.assertNotIn("chest pain", q_headache)
+        self.assertNotIn("sertraline", q_headache)
+        self.assertEqual(
+            localize_triple_source_quote(clin_compound, "patient", "started", "sertraline"),
+            "after starting sertraline",
+        )
+
+        # 6. Retroactive `aggregate_triplets` localization cleans pre-existing compound quotes & citation tags
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = SemanticPrismStage1Pipeline(outputs_dir=tmp, print_checkpoints=False)
+            preexisting = [
+                {
+                    "subject": "{PERSON}",
+                    "predicate": "suffered from",
+                    "object": "minor groin injury",
+                    "source_quote": compound_sent,
+                    "theme_association": "Clinical Assessment",
+                    "source_document": "1",
+                }
+            ]
+            (pipe.triples_dir / "1_triplets.json").write_text(json.dumps(preexisting), encoding="utf-8")
+            agg = pipe.aggregate_triplets()
+            self.assertEqual(len(agg), 1)
+            self.assertEqual(agg[0]["source_quote"], "after a minor groin injury")
+
 
 if __name__ == "__main__":
     unittest.main()
