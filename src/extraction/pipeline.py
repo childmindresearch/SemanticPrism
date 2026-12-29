@@ -55,8 +55,6 @@ from src.extraction.prompts import (
     CLUSTER_MAP_USER_PROMPT,
     CLUSTER_REDUCE_SYSTEM_PROMPT,
     CLUSTER_REDUCE_USER_PROMPT,
-    COMPACT_TRIPLE_EXTRACTION_SYSTEM_PROMPT,
-    COMPACT_TRIPLE_EXTRACTION_USER_PROMPT,
     THEME_DISCOVERY_SYSTEM_PROMPT,
     THEME_DISCOVERY_USER_PROMPT,
     TRIPLE_EXTRACTION_SYSTEM_PROMPT,
@@ -64,38 +62,12 @@ from src.extraction.prompts import (
 )
 from src.extraction.schemas import (
     ClusterCandidateSynthesis,
-    CompactTripleExtractionResult,
     MasterThemeSynthesisResult,
     RawTriple,
     Theme,
     ThemeDiscoveryResult,
     TripleExtractionResult,
-    localize_triple_source_quote,
-    resolve_compact_triples,
-    salvage_partial_compact_triples,
     salvage_partial_triples,
-    strip_citation_artifacts,
-)
-
-
-_CLOSED_PHATIC_VOCAB: Set[str] = {
-    "hi", "hello", "hey", "greetings", "welcome", "good", "morning", "afternoon", "evening",
-    "thanks", "thank", "you", "ty", "thx", "appreciate", "it", "much", "so", "very",
-    "ok", "okay", "k", "kk", "got", "gotcha", "understood", "i", "see", "makes", "sense",
-    "sure", "thing", "sounds", "great", "awesome", "perfect", "cool", "alright", "right",
-    "np", "problem", "worries", "anytime", "glad", "to", "help", "happy", "can", "how",
-    "today", "assist", "there", "bye", "goodbye", "cya", "take", "care", "talk", "soon",
-    "later", "cheers", "best", "regards", "sincerely", "hmm", "uh", "um", "oh", "ah", "wow",
-    "lol", "haha", "hehe", "yep", "yup", "yeah", "mmhmm", "amen", "please", "let", "me", "know",
-}
-
-_CLOSED_PHATIC_EXACT_PHRASES: Set[str] = {
-    "no problem", "no worries", "no thank you", "no thanks",
-}
-
-_SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:(?:user|assistant|bot|agent|human|ai|system|speaker\s*\d+|client|member|clinician|patient|therapist|doctor|dr\.?)\s*:\s*)+",
-    re.IGNORECASE,
 )
 
 
@@ -121,7 +93,6 @@ class SemanticPrismStage1Pipeline:
         context: Optional[PipelineRunContext] = None,
         prism_pipeline: Optional[PrismPipeline] = None,
         model_name: str = _DEFAULT_MODEL_NAME,
-        triple_model_name: Optional[str] = None,
         theme_embedding_model: str = _DEFAULT_EMBEDDING_MODEL,
         device: str = "auto",
         torch_dtype: str = "auto",
@@ -138,9 +109,6 @@ class SemanticPrismStage1Pipeline:
         id_column: str = "unique_val",
         text_column: str = "report",
         document_limit: Optional[int] = None,
-        triple_discovery_max_docs: Optional[int] = None,
-        prefilter_low_info_sentences: bool = True,
-        triple_wave_docs: int = 500,
         outputs_dir: str = "outputs",
         save_llm_payloads: bool = True,
         resume_mode: str = "skip",
@@ -157,13 +125,6 @@ class SemanticPrismStage1Pipeline:
     ):
         self.context = context or PipelineRunContext()
         self.model_name = model_name
-        self.triple_model_name: Optional[str] = (
-            triple_model_name.strip()
-            if isinstance(triple_model_name, str) and triple_model_name.strip()
-            else None
-        )
-        self.effective_triple_model_name: str = self.triple_model_name or self.model_name
-        self._injected_prism: bool = prism_pipeline is not None
         self.theme_embedding_model = theme_embedding_model
         self.device = device
         self.torch_dtype = torch_dtype
@@ -180,13 +141,6 @@ class SemanticPrismStage1Pipeline:
         self.id_column = id_column
         self.text_column = text_column
         self.document_limit = document_limit
-        self.triple_discovery_max_docs = (
-            int(triple_discovery_max_docs)
-            if isinstance(triple_discovery_max_docs, int) and triple_discovery_max_docs > 0
-            else None
-        )
-        self.prefilter_low_info_sentences = bool(prefilter_low_info_sentences)
-        self.triple_wave_docs = max(1, int(triple_wave_docs or 500))
         self.outputs_dir = outputs_dir
         self.save_llm_payloads = save_llm_payloads
         self.resume_mode = resume_mode
@@ -216,39 +170,31 @@ class SemanticPrismStage1Pipeline:
         if prism_pipeline is not None:
             self.prism = prism_pipeline
         else:
-            self.prism = self._build_prism_instance(self.model_name)
+            self.prism = PrismPipeline(
+                model_name=self.model_name,
+                device=self.device,
+                batch_size=self.batch_size,
+                config={
+                    "model": {
+                        "name": self.model_name,
+                        "device": self.device,
+                        "torch_dtype": self.torch_dtype,
+                        "load_in_4bit": self.load_in_4bit,
+                        "load_in_8bit": self.load_in_8bit,
+                        "attn_implementation": self.attn_implementation,
+                    },
+                    "inference": {
+                        "batch_size": self.batch_size,
+                        "temperature": self.temperature,
+                        "constrain_json": self.constrain_json,
+                    },
+                },
+            )
 
         if self.context.master_themes is None:
             self.load_master_themes()
 
-        self._write_model_execution_metadata()
-
-    def _build_prism_instance(self, target_model_name: str) -> PrismPipeline:
-        return PrismPipeline(
-            model_name=target_model_name,
-            device=self.device,
-            batch_size=self.batch_size,
-            config={
-                "model": {
-                    "name": target_model_name,
-                    "device": self.device,
-                    "torch_dtype": self.torch_dtype,
-                    "load_in_4bit": self.load_in_4bit,
-                    "load_in_8bit": self.load_in_8bit,
-                    "attn_implementation": self.attn_implementation,
-                },
-                "inference": {
-                    "batch_size": self.batch_size,
-                    "temperature": self.temperature,
-                    "constrain_json": self.constrain_json,
-                },
-            },
-        )
-
-    def _write_model_execution_metadata(self, sampled_docs: Optional[int] = None) -> None:
-        init_profile = self._resolve_triple_extraction_profile(
-            model_name_override=self.effective_triple_model_name
-        )
+        init_profile = self._resolve_triple_extraction_profile()
         try:
             with open(self.out_dir / "model_execution_metadata.json", "w", encoding="utf-8") as mf:
                 json.dump(
@@ -256,14 +202,11 @@ class SemanticPrismStage1Pipeline:
                         "stage": "stage_1_extraction",
                         "configured_model": self.model_name,
                         "active_model": self.model_name,
-                        "triple_model": self.effective_triple_model_name,
                         "embedding_model": self.theme_embedding_model,
                         "capability_tier": init_profile["tier"],
                         "triple_chunk_target_words": init_profile["chunk_words"],
                         "triple_chunk_overlap_words": init_profile["overlap_words"],
                         "triple_max_new_tokens": init_profile["max_new_tokens"],
-                        "triple_discovery_max_docs": self.triple_discovery_max_docs,
-                        "triple_discovery_sampled_docs": sampled_docs,
                         "quantization_or_dtype": (
                             "4-bit NF4"
                             if self.load_in_4bit
@@ -325,20 +268,14 @@ class SemanticPrismStage1Pipeline:
 
         return None
 
-    def _detect_model_capability_tier(
-        self,
-        model_name_override: Optional[str] = None,
-        prism_override: Any = None,
-    ) -> Tuple[str, Optional[float], Optional[int]]:
+    def _detect_model_capability_tier(self) -> Tuple[str, Optional[float], Optional[int]]:
         """
         Classify the active extraction LLM into 'compact', 'mid', or 'large' so chunk density
         and output token budgets adapt automatically across 3B laptop models and 27B+ server models.
         """
-        target_name = model_name_override or self.model_name
-        target_prism = prism_override if prism_override is not None else self.prism
-        est_b = self._estimate_model_billions(target_name, target_prism, self.load_in_4bit)
-        if getattr(target_prism, "engine", None) is not None:
-            known_ctx: Optional[int] = self._apply_context_window_cap(target_prism)
+        est_b = self._estimate_model_billions(self.model_name, self.prism, self.load_in_4bit)
+        if getattr(self.prism, "engine", None) is not None:
+            known_ctx: Optional[int] = self._apply_context_window_cap()
         elif isinstance(self.context_window_cap, int) and self.context_window_cap > 0:
             known_ctx = self.context_window_cap
         else:
@@ -355,25 +292,16 @@ class SemanticPrismStage1Pipeline:
             return "mid", est_b, known_ctx
         return "large", est_b, known_ctx
 
-    def _resolve_triple_extraction_profile(
-        self,
-        model_name_override: Optional[str] = None,
-        prism_override: Any = None,
-    ) -> Dict[str, Any]:
+    def _resolve_triple_extraction_profile(self) -> Dict[str, Any]:
         """
         Resolve Phase 3 target chunk words, overlap words, and max_new_tokens dynamically
-        for sentence-indexed compact `[sent_id, subj, pred, obj, theme_id]` extraction (~16 tokens/triple).
-        Keeps default `max_new_tokens < 2048` so PrismRunner avoids `repetition_penalty=1.05` overhead
-        and maximizes concurrent GPU batch size.
+        when configured as 'auto', while honoring explicit integer overrides.
         """
-        tier, est_b, known_ctx = self._detect_model_capability_tier(
-            model_name_override=model_name_override,
-            prism_override=prism_override,
-        )
+        tier, est_b, known_ctx = self._detect_model_capability_tier()
         tier_defaults = {
-            "compact": {"chunk_words": 450, "overlap_words": 25, "max_new_tokens": 768},
-            "mid": {"chunk_words": 800, "overlap_words": 35, "max_new_tokens": 896},
-            "large": {"chunk_words": 1200, "overlap_words": 40, "max_new_tokens": 1024},
+            "compact": {"chunk_words": 240, "overlap_words": 30, "max_new_tokens": 1280},
+            "mid": {"chunk_words": 380, "overlap_words": 40, "max_new_tokens": 1792},
+            "large": {"chunk_words": 600, "overlap_words": 50, "max_new_tokens": 2560},
         }[tier]
 
         if isinstance(self.triple_chunk_max_words, int) and self.triple_chunk_max_words > 0:
@@ -941,17 +869,16 @@ class SemanticPrismStage1Pipeline:
     # PHASE 1: GLOBAL THEME DISCOVERY & AGGREGATION
     # =========================================================================
 
-    def _apply_context_window_cap(self, prism_override: Any = None) -> int:
-        target_prism = prism_override if prism_override is not None else self.prism
-        native_ctx = getattr(target_prism, "context_window", 4096) or 4096
+    def _apply_context_window_cap(self) -> int:
+        native_ctx = getattr(self.prism, "context_window", 4096) or 4096
         if isinstance(self.context_window_cap, int) and self.context_window_cap > 0:
             effective_ctx = min(native_ctx, self.context_window_cap)
         else:
             effective_ctx = native_ctx
-        target_prism.context_window = effective_ctx
-        if getattr(target_prism, "engine", None) is not None:
+        self.prism.context_window = effective_ctx
+        if self.prism.engine is not None:
             try:
-                target_prism.engine.context_window = effective_ctx
+                self.prism.engine.context_window = effective_ctx
             except AttributeError:
                 pass
         return effective_ctx
@@ -962,24 +889,18 @@ class SemanticPrismStage1Pipeline:
         max_new_tokens: int,
         system_prompt: Optional[str] = None,
         template_text: Optional[str] = None,
-        prism_override: Any = None,
-        model_name_override: Optional[str] = None,
     ) -> int:
-        target_prism = prism_override if prism_override is not None else self.prism
-        if getattr(target_prism, "engine", None) is not None or (
+        if getattr(self.prism, "engine", None) is not None or (
             isinstance(self.context_window_cap, int) and self.context_window_cap > 0
         ):
-            effective_ctx = self._apply_context_window_cap(target_prism)
+            effective_ctx = self._apply_context_window_cap()
         else:
-            tier, _, _ = self._detect_model_capability_tier(
-                model_name_override=model_name_override,
-                prism_override=target_prism,
-            )
-            native_ctx = getattr(target_prism, "context_window", 4096) or 4096
+            tier, _, _ = self._detect_model_capability_tier()
+            native_ctx = getattr(self.prism, "context_window", 4096) or 4096
             effective_ctx = max(native_ctx, 8192 if tier == "compact" else 32768)
         try:
             budget = ContextBudget.from_tokenizer(
-                tokenizer=getattr(target_prism, "tokenizer", None),
+                tokenizer=self.prism.tokenizer,
                 context_limit=effective_ctx,
                 system_prompt=system_prompt,
                 template_text=template_text,
@@ -1573,517 +1494,26 @@ class SemanticPrismStage1Pipeline:
         return master_res
 
     # =========================================================================
-    # PHASE 3: HIGH-THROUGHPUT SENTENCE-INDEXED SVO TRIPLE EXTRACTION
+    # PHASE 3: GLOBAL SVO TRIPLE EXTRACTION & AGGREGATION
     # =========================================================================
-
-    @staticmethod
-    def _is_pure_phatic_filler_line(line: str) -> bool:
-        """
-        Strict zero-entity-loss phatic backchannel filter:
-        Returns True ONLY when an utterance has <= 8 words, ZERO digits, ZERO mid-sentence
-        capitalized proper nouns/acronyms, and 100% of tokens belong to `_CLOSED_PHATIC_VOCAB`
-        (or `_CLOSED_PHATIC_EXACT_PHRASES` / pure decorative dividers).
-        Short clinical negations ('No seizures.', 'Denies fever.') and greeting lines introducing
-        named entities ('Hi Dr. Patel, my son Leo...') are 100% preserved.
-        """
-        stripped = line.strip()
-        if not stripped:
-            return True
-        if re.match(r"^[-=_*~#>\s]+$", stripped) and not any(ch.isalnum() for ch in stripped):
-            return True
-
-        body = _SPEAKER_PREFIX_RE.sub("", stripped).strip()
-        if not body:
-            return True
-        if any(ch.isdigit() for ch in body):
-            return False
-
-        words = body.split()
-        if len(words) > 8:
-            return False
-
-        # Never drop a line containing mid-clause capitalized proper nouns or non-phatic acronyms
-        for idx_w, w in enumerate(words):
-            clean_w = w.strip(".,!?;:\"'()[]")
-            if not clean_w:
-                continue
-            if len(clean_w) >= 2 and clean_w.isupper() and clean_w.lower() not in _CLOSED_PHATIC_VOCAB:
-                return False
-            if idx_w > 0:
-                prev_raw = words[idx_w - 1].rstrip("\"' )]")
-                is_sentence_start = prev_raw.endswith((".", "!", "?"))
-                if (
-                    not is_sentence_start
-                    and clean_w != "I"
-                    and not clean_w.startswith("I'")
-                    and any(ch.isupper() for ch in clean_w)
-                    and clean_w.lower() not in {"morning", "afternoon", "evening", "you", "there", "care"}
-                ):
-                    return False
-
-        alpha_tokens = re.findall(r"[a-z']+", body.lower())
-        if not alpha_tokens:
-            return True
-
-        normalized_phrase = " ".join(t.replace("'", "") for t in alpha_tokens)
-        if normalized_phrase in _CLOSED_PHATIC_EXACT_PHRASES:
-            return True
-
-        return all(
-            (tok in _CLOSED_PHATIC_VOCAB or tok.replace("'", "") in _CLOSED_PHATIC_VOCAB)
-            for tok in alpha_tokens
-        )
-
-    @classmethod
-    def _prepare_indexed_triple_chunks(
-        cls,
-        doc_text: str,
-        max_words: int,
-        overlap_words: int,
-        prefilter_phatic: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        Single O(Lines) linear pre-processor for Phase 3 SVO extraction:
-          1. Filters pure phatic conversational filler lines (with non-empty fallback).
-          2. Tracks active section headers & document lead in O(Lines) (eliminating O(DocLength^2) rescans).
-          3. Splits prose into sentences and breaks >55-word unpunctuated chat run-ons on clause boundaries,
-             then coalesces ultra-short replies (<35 chars) with their governing prompt/line so every `[sid]`
-             span satisfies Stage 4's `min_sentence_length` and maximizes Stage 2 sentence-vector fidelity.
-          4. Packs spans into chunks (`<= max_words`) with `overlap_words` overlap and numbers `[1]..[M]`.
-        """
-        if not doc_text or not doc_text.strip():
-            return []
-
-        max_words = max(40, int(max_words))
-        overlap_words = max(0, min(int(overlap_words), max_words // 3))
-
-        norm_doc = re.sub(r"\r\n?", "\n", doc_text).strip()
-        raw_lines = [
-            cleaned_ln
-            for ln in norm_doc.split("\n")
-            if ln.strip()
-            for cleaned_ln in (strip_citation_artifacts(ln),)
-            if cleaned_ln
-        ]
-        if not raw_lines:
-            return []
-
-        sentence_split_re = re.compile(r'(?<=[.!?])(?:["\')\]]+)?\s+(?=[A-Z0-9"\'(\[])')
-        clause_split_re = re.compile(r"(?:(?<=[;:])\s+|(?:\s+—\s+)|(?:,\s+(?=(?:and|but|so|because|while|although)\b)))", re.IGNORECASE)
-
-        # Extract document lead once in O(1)
-        doc_lead = ""
-        for ln in raw_lines[:5]:
-            if cls._is_standalone_header_line(ln) and len(raw_lines) > 1:
-                continue
-            if prefilter_phatic and cls._is_pure_phatic_filler_line(ln):
-                continue
-            first_sent = re.split(r"(?<=[.!?])\s+", ln, maxsplit=1)[0].strip()
-            lw = first_sent.split()
-            doc_lead = " ".join(lw[:24]) + ("..." if len(lw) > 24 else "")
-            break
-        if not doc_lead:
-            doc_lead = " ".join(raw_lines[0].split()[:20])
-
-        def _extract_spans(apply_filter: bool) -> List[Dict[str, Any]]:
-            active_header = ""
-            pending_header_prefix = ""
-            raw_spans: List[Dict[str, Any]] = []
-
-            for ln in raw_lines:
-                if cls._is_standalone_header_line(ln):
-                    active_header = ln.lstrip("#").strip().rstrip(":")
-                    pending_header_prefix = ln.strip()
-                    continue
-                if apply_filter and cls._is_pure_phatic_filler_line(ln):
-                    continue
-
-                sents = [s.strip() for s in sentence_split_re.split(ln) if s.strip()]
-                if not sents:
-                    continue
-                if pending_header_prefix:
-                    sents[0] = f"{pending_header_prefix} — {sents[0]}"
-                    pending_header_prefix = ""
-
-                for s_txt in sents:
-                    s_words = s_txt.split()
-                    if len(s_words) <= 55:
-                        raw_spans.append({"text": s_txt, "w_count": len(s_words), "header": active_header})
-                    else:
-                        # Split unpunctuated chatlog run-ons (>55 words) at clause boundaries or 45-word windows
-                        clauses = [c.strip() for c in clause_split_re.split(s_txt) if c.strip()]
-                        buf: List[str] = []
-                        buf_w = 0
-                        for cl in clauses:
-                            cw = cl.split()
-                            if len(cw) > 55:
-                                if buf:
-                                    raw_spans.append({"text": " ".join(buf), "w_count": buf_w, "header": active_header})
-                                    buf, buf_w = [], 0
-                                for i in range(0, len(cw), 45):
-                                    piece = cw[i : i + 45]
-                                    raw_spans.append({"text": " ".join(piece), "w_count": len(piece), "header": active_header})
-                            elif buf_w + len(cw) <= 50:
-                                buf.append(cl)
-                                buf_w += len(cw)
-                            else:
-                                if buf:
-                                    raw_spans.append({"text": " ".join(buf), "w_count": buf_w, "header": active_header})
-                                buf, buf_w = [cl], len(cw)
-                        if buf:
-                            raw_spans.append({"text": " ".join(buf), "w_count": buf_w, "header": active_header})
-
-            if pending_header_prefix and not raw_spans:
-                pw = pending_header_prefix.split()
-                raw_spans.append({"text": pending_header_prefix, "w_count": len(pw), "header": active_header})
-
-            # Coalesce ultra-short Q&A replies / orphan fragments (body < 20 chars or < 18 total chars,
-            # or <= 5-word reply immediately following a '?' prompt) while keeping standalone >= 20-char
-            # sentences distinct so each `[sid]` remains topically narrow.
-            coalesced: List[Dict[str, Any]] = []
-            idx_s = 0
-            while idx_s < len(raw_spans):
-                cur = raw_spans[idx_s]
-                cur_body = _SPEAKER_PREFIX_RE.sub("", cur["text"]).strip()
-                prev_is_question = bool(coalesced and coalesced[-1]["text"].rstrip().endswith("?"))
-                needs_coalesce = (
-                    len(cur["text"]) < 18
-                    or len(cur_body) < 20
-                    or (prev_is_question and len(cur_body.split()) <= 5)
-                )
-                if needs_coalesce:
-                    if coalesced and coalesced[-1]["w_count"] + cur["w_count"] <= 48 and coalesced[-1]["header"] == cur["header"]:
-                        coalesced[-1]["text"] = f"{coalesced[-1]['text']} {cur['text']}"
-                        coalesced[-1]["w_count"] += cur["w_count"]
-                        idx_s += 1
-                        continue
-                    if idx_s + 1 < len(raw_spans) and cur["w_count"] + raw_spans[idx_s + 1]["w_count"] <= 48:
-                        nxt = raw_spans[idx_s + 1]
-                        coalesced.append({
-                            "text": f"{cur['text']} {nxt['text']}",
-                            "w_count": cur["w_count"] + nxt["w_count"],
-                            "header": cur["header"] or nxt["header"],
-                        })
-                        idx_s += 2
-                        continue
-                coalesced.append(dict(cur))
-                idx_s += 1
-
-            cursor = 0
-            for sp in coalesced:
-                sp["start_w"] = cursor
-                cursor += sp["w_count"]
-                sp["end_w"] = cursor
-            return coalesced
-
-        spans = _extract_spans(apply_filter=prefilter_phatic)
-        if not spans and prefilter_phatic:
-            spans = _extract_spans(apply_filter=False)
-        if not spans:
-            return []
-
-        # Pack spans into chunks <= max_words
-        groups: List[List[Dict[str, Any]]] = []
-        cur_grp: List[Dict[str, Any]] = []
-        cur_w = 0
-        for sp in spans:
-            sw = sp["w_count"]
-            if cur_grp and cur_w + sw > max_words:
-                groups.append(cur_grp)
-                cur_grp = [sp]
-                cur_w = sw
-            else:
-                cur_grp.append(sp)
-                cur_w += sw
-        if cur_grp:
-            groups.append(cur_grp)
-
-        # Absorb tiny trailing orphan group into previous group when within 1.2x budget
-        if len(groups) >= 2:
-            tail_w = sum(x["w_count"] for x in groups[-1])
-            prev_w = sum(x["w_count"] for x in groups[-2])
-            if tail_w <= max(35, max_words // 5) and (prev_w + tail_w) <= int(max_words * 1.2):
-                groups[-2].extend(groups[-1])
-                groups.pop()
-
-        prepared_chunks: List[Dict[str, Any]] = []
-        for g_idx, grp in enumerate(groups):
-            if g_idx > 0 and overlap_words > 0:
-                prev_grp = groups[g_idx - 1]
-                ov_spans: List[Dict[str, Any]] = []
-                ov_w = 0
-                for p_sp in reversed(prev_grp):
-                    limit_ov = overlap_words if ov_spans else max(overlap_words, int(overlap_words * 1.5))
-                    if ov_w + p_sp["w_count"] <= limit_ov:
-                        ov_spans.append(p_sp)
-                        ov_w += p_sp["w_count"]
-                    else:
-                        break
-                ov_spans.reverse()
-                chunk_spans = ov_spans + grp
-            else:
-                chunk_spans = grp
-
-            sent_map: Dict[int, str] = {}
-            numbered_lines: List[str] = []
-            for s_num, sp in enumerate(chunk_spans, start=1):
-                sent_map[s_num] = sp["text"]
-                numbered_lines.append(f"[{s_num}] {sp['text']}")
-            numbered_block = "\n".join(numbered_lines)
-
-            context_anchor = ""
-            if g_idx > 0:
-                anchor_parts = [f"Document Lead: {doc_lead}"]
-                hdr = chunk_spans[0].get("header") or ""
-                if hdr and hdr.lower() not in doc_lead.lower():
-                    anchor_parts.append(f"Active Section: {hdr}")
-                context_anchor = "\n".join(anchor_parts)
-
-            if context_anchor:
-                user_prompt = (
-                    "Extract all atomic `[sent_id, \"subject\", \"predicate\", \"object\", theme_id]` tuples "
-                    "from `<source_text>` into `{\"t\":[...]}` (use `<context_anchor>` only to resolve pronouns/roles; "
-                    "do NOT extract tuples solely from `<context_anchor>`):\n\n"
-                    f"<context_anchor>\n{context_anchor}\n</context_anchor>\n\n"
-                    f"<source_text>\n{numbered_block}\n</source_text>"
-                )
-            else:
-                user_prompt = COMPACT_TRIPLE_EXTRACTION_USER_PROMPT.format(numbered_sentences=numbered_block)
-
-            prepared_chunks.append({
-                "chunk_idx": g_idx,
-                "start_word": chunk_spans[0]["start_w"],
-                "end_word": chunk_spans[-1]["end_w"],
-                "spans": chunk_spans,
-                "sent_map": sent_map,
-                "raw_chunk_text": "\n".join(sp["text"] for sp in chunk_spans),
-                "context_anchor": context_anchor,
-                "user_prompt": user_prompt,
-            })
-
-        return prepared_chunks
-
-    def _select_theme_stratified_documents(
-        self,
-        documents: List[Dict[str, str]],
-        max_docs: int,
-    ) -> List[Dict[str, str]]:
-        """
-        Selects a resume-safe, theme-stratified diverse subset of `max_docs` documents across all
-        Phase 2 Master Themes so minority themes receive guaranteed floor + log-proportional coverage,
-        counting already-extracted cohort `*_triplets.json` files toward quotas without wasting prior work.
-        """
-        if max_docs <= 0 or len(documents) <= max_docs:
-            return documents
-
-        selection_cache_path = self.out_dir / "triple_discovery_selected_docs.json"
-        doc_by_id: Dict[str, Dict[str, str]] = {d["id"]: d for d in documents}
-
-        if self.resume_mode == "skip" and selection_cache_path.exists():
-            try:
-                cached_sel = json.loads(selection_cache_path.read_text(encoding="utf-8"))
-                if (
-                    isinstance(cached_sel, dict)
-                    and cached_sel.get("max_docs") == max_docs
-                    and cached_sel.get("corpus_total_docs") == len(documents)
-                ):
-                    sel_ids = [str(x) for x in cached_sel.get("selected_doc_ids", []) if str(x) in doc_by_id]
-                    if len(sel_ids) >= min(max_docs, len(doc_by_id)):
-                        self._log_checkpoint(
-                            "Phase 3: Stratified Discovery",
-                            f"Reusing cached theme-stratified selection ({len(sel_ids)}/{len(documents)} documents) from '{selection_cache_path.name}'.",
-                        )
-                        return [doc_by_id[did] for did in sel_ids]
-            except Exception:
-                pass
-
-        # Build raw_theme_title_lower -> master_theme lookup from theme_mapping_clusters.json
-        raw_to_master: Dict[str, str] = {}
-        mapping_path = self.out_dir / "theme_mapping_clusters.json"
-        if mapping_path.exists():
-            try:
-                m_data = json.loads(mapping_path.read_text(encoding="utf-8"))
-                if isinstance(m_data, dict):
-                    for m_name, entries in m_data.items():
-                        if isinstance(entries, list):
-                            for ent in entries:
-                                if isinstance(ent, dict) and ent.get("raw_theme"):
-                                    raw_to_master[str(ent["raw_theme"]).strip().lower()] = str(m_name)
-            except Exception:
-                pass
-
-        known_masters: List[str] = (
-            list(self.context.master_themes.master_themes)
-            if (self.context.master_themes and self.context.master_themes.master_themes)
-            else sorted(set(raw_to_master.values()))
-        )
-        if "Other" not in known_masters:
-            known_masters_with_other = known_masters + ["Other"]
-        else:
-            known_masters_with_other = list(known_masters)
-
-        doc_themes_map: Dict[str, Set[str]] = {}
-        doc_density_score: Dict[str, float] = {}
-        theme_to_doc_ids: Dict[str, List[str]] = defaultdict(list)
-        cached_ids: List[str] = []
-
-        for doc in documents:
-            did = doc["id"]
-            safe_n = self.sanitize_filename(did)
-            if self.resume_mode == "skip" and (self.triples_dir / f"{safe_n}_triplets.json").exists():
-                cached_ids.append(did)
-
-            mapped_set: Set[str] = set()
-            t_file = self.themes_dir / f"{safe_n}_themes.json"
-            if t_file.exists() and raw_to_master:
-                try:
-                    t_items = json.loads(t_file.read_text(encoding="utf-8"))
-                    if isinstance(t_items, list):
-                        for ti in t_items:
-                            raw_t = str(ti.get("title", "") if isinstance(ti, dict) else ti).strip().lower()
-                            if raw_t in raw_to_master:
-                                mapped_set.add(raw_to_master[raw_t])
-                except Exception:
-                    pass
-            if not mapped_set:
-                mapped_set = {"Other"}
-
-            doc_themes_map[did] = mapped_set
-            wc = max(1, len(doc["text"].split()))
-            # Favor substantive documents (50..2500 words) carrying rich multi-theme content
-            doc_density_score[did] = math.log1p(min(wc, 2500)) + 0.35 * len(mapped_set)
-            for mt in mapped_set:
-                theme_to_doc_ids[mt].append(did)
-
-        active_themes = [mt for mt in known_masters_with_other if theme_to_doc_ids.get(mt)]
-        if not active_themes:
-            active_themes = ["Other"]
-
-        selected_set: Set[str] = set(cached_ids)
-        selected_ordered: List[str] = list(cached_ids)
-        theme_covered_counts: Dict[str, int] = defaultdict(int)
-        for cid in cached_ids:
-            for mt in doc_themes_map.get(cid, {"Other"}):
-                theme_covered_counts[mt] += 1
-
-        # Compute fair per-theme target floor + log-proportional quota across active Master Themes
-        n_active = max(1, len(active_themes))
-        floor_per_theme = max(1, min(max_docs // n_active, max(2, max_docs // (2 * n_active))))
-        theme_quotas: Dict[str, int] = {}
-        log_weights = {mt: math.log1p(len(theme_to_doc_ids[mt])) for mt in active_themes}
-        total_log_w = sum(log_weights.values()) or 1.0
-        rem_after_floor = max(0, max_docs - floor_per_theme * n_active)
-
-        for mt in active_themes:
-            avail_n = len(theme_to_doc_ids[mt])
-            prop_share = int(round(rem_after_floor * (log_weights[mt] / total_log_w)))
-            theme_quotas[mt] = min(avail_n, floor_per_theme + prop_share)
-
-        # Sort candidate pools per theme by information density descending (deterministic tie-break on doc_id)
-        for mt in active_themes:
-            theme_to_doc_ids[mt].sort(key=lambda d_id: (-doc_density_score[d_id], d_id))
-
-        # Pass 1: Ensure every Master Theme (especially rare minority themes!) reaches its floor/quota
-        # even if cached_ids already met `max_docs`, top up uncovered minority themes up to `floor_per_theme`
-        minority_first = sorted(active_themes, key=lambda mt: len(theme_to_doc_ids[mt]))
-        for mt in minority_first:
-            target_q = floor_per_theme if len(selected_ordered) >= max_docs else theme_quotas[mt]
-            if theme_covered_counts[mt] >= target_q:
-                continue
-            for cand_id in theme_to_doc_ids[mt]:
-                if theme_covered_counts[mt] >= target_q:
-                    break
-                if len(selected_ordered) >= max_docs and theme_covered_counts[mt] >= floor_per_theme:
-                    break
-                if cand_id in selected_set:
-                    continue
-                selected_set.add(cand_id)
-                selected_ordered.append(cand_id)
-                for c_mt in doc_themes_map[cand_id]:
-                    theme_covered_counts[c_mt] += 1
-
-        # Pass 2: Fill any remaining budget up to `max_docs` by submodular theme-deficit + density score
-        if len(selected_ordered) < max_docs:
-            remaining_cands = [d["id"] for d in documents if d["id"] not in selected_set]
-            remaining_cands.sort(
-                key=lambda d_id: (
-                    -sum(1.0 / (1.0 + theme_covered_counts[m]) for m in doc_themes_map[d_id]),
-                    -doc_density_score[d_id],
-                    d_id,
-                )
-            )
-            needed = max_docs - len(selected_ordered)
-            for cand_id in remaining_cands[:needed]:
-                selected_set.add(cand_id)
-                selected_ordered.append(cand_id)
-                for c_mt in doc_themes_map[cand_id]:
-                    theme_covered_counts[c_mt] += 1
-
-        # Preserve original corpus ordering among selected documents
-        final_docs = [d for d in documents if d["id"] in selected_set]
-        try:
-            with open(selection_cache_path, "w", encoding="utf-8") as sf:
-                json.dump(
-                    {
-                        "max_docs": max_docs,
-                        "corpus_total_docs": len(documents),
-                        "selected_count": len(final_docs),
-                        "cached_reused_count": len(cached_ids),
-                        "theme_coverage_counts": {k: int(v) for k, v in sorted(theme_covered_counts.items())},
-                        "selected_doc_ids": [d["id"] for d in final_docs],
-                    },
-                    sf,
-                    indent=2,
-                )
-        except Exception:
-            pass
-
-        self._write_model_execution_metadata(sampled_docs=len(final_docs))
-        cov_summary = ", ".join(f"{k}:{theme_covered_counts[k]}" for k in active_themes[:8])
-        if len(active_themes) > 8:
-            cov_summary += ", ..."
-        self._log_checkpoint(
-            "Phase 3: Stratified Discovery",
-            f"Selected {len(final_docs)}/{len(documents)} theme-stratified documents across {len(active_themes)} theme strata "
-            f"({len(cached_ids)} already cached on disk; coverage=[{cov_summary}]).",
-        )
-        return final_docs
 
     def extract_triples_across_documents(
         self,
         documents: List[Dict[str, str]],
         dry_run: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        Phase 3: High-throughput sentence-indexed SVO triple extraction across documents:
-          - Strips zero-info conversational backchannels via strict closed-vocabulary pre-filter.
-          - Numbers sentences `[1]..[N]` per chunk and encodes Master Themes as integer IDs `0..K`,
-            cutting generated LLM tokens ~5x while restoring 100% verbatim `source_quote` and
-            `theme_association` deterministically on CPU.
-          - Streams pending documents in bounded `triple_wave_docs` waves and supports optional
-            dedicated `triple_model_name` and `triple_discovery_max_docs` theme-stratified sampling.
-        """
+        """Phase 3: Extract atomic (Subject, Predicate, Object) triples across documents."""
         is_dry = self.dry_run if dry_run is None else dry_run
-        active_model_label = self.effective_triple_model_name
-        print(f"\n=== Phase 3: Global Triple Extraction (Model: {active_model_label}) ===")
+        print(f"\n=== Phase 3: Global Triple Extraction (Model: {self.model_name}) ===")
+        total_docs = len(documents)
         cohort_safe_names = {self.sanitize_filename(d["id"]) for d in documents}
         self._active_triple_safe_names = cohort_safe_names
-        if not documents:
+        if total_docs == 0:
             return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
         if not self.context.master_themes:
             self.load_master_themes()
 
-        target_documents = documents
-        if self.triple_discovery_max_docs is not None and len(documents) > self.triple_discovery_max_docs:
-            target_documents = self._select_theme_stratified_documents(
-                documents, self.triple_discovery_max_docs
-            )
-
-        total_docs = len(target_documents)
-
-        # Build integer Master Theme Codebook: 0 -> "Other", 1..K -> master_themes
-        theme_id_map: Dict[int, str] = {0: "Other"}
         sys_context_lines: List[str] = []
         if self.context.master_themes:
             m_domain = str(self.context.master_themes.master_domain or "").strip()
@@ -2091,478 +1521,390 @@ class SemanticPrismStage1Pipeline:
                 sys_context_lines.append(f'Corpus Master Domain: "{m_domain}"')
 
         if self.context.master_themes and self.context.master_themes.master_themes:
-            m_themes = list(self.context.master_themes.master_themes)
+            m_themes = self.context.master_themes.master_themes
+            theme_list = ", ".join([f'"{t}"' for t in m_themes])
+            sys_context_lines.append(f'Allowed theme_association values: [{theme_list}, "Other"]')
             cands = self.context.cluster_candidates
-            has_aligned_cands = bool(cands and len(cands) == len(m_themes) and len(m_themes) <= 18)
-            codebook_lines = ['  0 = "Other" (fallback when no specific theme below applies)']
-            for idx_t, t_title in enumerate(m_themes, start=1):
-                theme_id_map[idx_t] = t_title
-                if has_aligned_cands:
-                    cand = cands[idx_t - 1]
+            if cands and len(cands) == len(m_themes) and len(m_themes) <= 15:
+                hint_lines: List[str] = []
+                for t_title, cand in zip(m_themes, cands):
                     scope_str = re.split(r"(?<=[.!?])\s+", str(cand.scope_definition or "").strip(), maxsplit=1)[0]
-                    sw = scope_str.split()
-                    short_scope = (" — " + " ".join(sw[:16]) + ("..." if len(sw) > 16 else "")) if sw else ""
-                    codebook_lines.append(f'  {idx_t} = "{t_title}"{short_scope}')
-                else:
-                    codebook_lines.append(f'  {idx_t} = "{t_title}"')
-            sys_context_lines.append("### Master Theme Codebook (`theme_id`):\n" + "\n".join(codebook_lines))
+                    scope_words = scope_str.split()
+                    if scope_words:
+                        short_scope = " ".join(scope_words[:20]) + ("..." if len(scope_words) > 20 else "")
+                        hint_lines.append(f'- "{t_title}": {short_scope}')
+                if hint_lines:
+                    sys_context_lines.append("Master Theme Scope Guide:\n" + "\n".join(hint_lines))
         else:
-            sys_context_lines.append('### Master Theme Codebook (`theme_id`):\n  0 = "Other"')
+            sys_context_lines.append('Allowed theme_association values: ["Other"]')
 
-        full_sys_prompt = f"{COMPACT_TRIPLE_EXTRACTION_SYSTEM_PROMPT}\n\n" + "\n".join(sys_context_lines)
-        # Omit `{schema_block}` so PrismRunner does not append ~250 redundant schema tokens onto every user chunk
+        sys_context = "\n" + "\n".join(sys_context_lines)
+        full_sys_prompt = f"{TRIPLE_EXTRACTION_SYSTEM_PROMPT}\n{sys_context}"
         triple_template = {
             "version": "1.0",
             "task": "triple_extraction",
             "system_prompt": full_sys_prompt,
-            "prompt": "{{ text }}",
+            "prompt": "{{ text }}\n\n{schema_block}",
         }
 
-        allowed_themes = set(theme_id_map.values()) - {"Other"}
+        allowed_themes = (
+            set(self.context.master_themes.master_themes)
+            if (self.context.master_themes and self.context.master_themes.master_themes)
+            else set()
+        )
         allowed_theme_ci = {t.lower(): t for t in allowed_themes}
-        allowed_theme_ci["other"] = "Other"
 
-        def _extract_triple_dicts(
-            items: List[Any],
-            doc_id: str,
-            sent_map: Dict[int, str],
-        ) -> List[Dict[str, Any]]:
-            raw_entries: List[Any] = []
+        def _extract_triple_dicts(items: List[Any], doc_id: str) -> List[Dict[str, Any]]:
+            extracted_triples: List[RawTriple] = []
             for item in items:
-                if isinstance(item, CompactTripleExtractionResult):
-                    if item.t:
-                        raw_entries.extend(item.t)
-                    if item.triples:
-                        raw_entries.extend(item.triples)
-                elif isinstance(item, TripleExtractionResult):
-                    raw_entries.extend(item.triples)
+                if isinstance(item, TripleExtractionResult):
+                    extracted_triples.extend(item.triples)
                 elif isinstance(item, RawTriple):
-                    raw_entries.append(item)
+                    extracted_triples.append(item)
                 elif isinstance(item, dict):
-                    if "t" in item and isinstance(item["t"], list):
-                        raw_entries.extend(item["t"])
-                    elif "triples" in item and isinstance(item["triples"], list):
-                        raw_entries.extend(item["triples"])
-                    else:
-                        raw_entries.append(item)
-                elif isinstance(item, (list, tuple)):
-                    raw_entries.append(item)
+                    try:
+                        parsed_tr = TripleExtractionResult.model_validate(item)
+                        extracted_triples.extend(parsed_tr.triples)
+                    except Exception:
+                        pass
 
-            resolved_models = resolve_compact_triples(
-                raw_entries=raw_entries,
-                sent_map=sent_map,
-                theme_id_map=theme_id_map,
-                allowed_theme_ci=allowed_theme_ci,
-            )
             dicts: List[Dict[str, Any]] = []
-            for t in resolved_models:
+            for t in extracted_triples:
                 t_dict = t.model_dump()
+                raw_assoc = str(t_dict.get("theme_association") or "Other").strip()
+                if allowed_themes:
+                    if raw_assoc in allowed_themes:
+                        t_dict["theme_association"] = raw_assoc
+                    elif raw_assoc.lower() in allowed_theme_ci:
+                        t_dict["theme_association"] = allowed_theme_ci[raw_assoc.lower()]
+                    else:
+                        t_dict["theme_association"] = "Other"
+                else:
+                    t_dict["theme_association"] = "Other"
                 t_dict["source_document"] = doc_id
                 dicts.append(t_dict)
             return dicts
 
-        # Filter already-completed documents upfront before initializing or swapping LLM engines
-        pending_docs: List[Dict[str, str]] = []
-        skipped_count = 0
-        for doc in target_documents:
+        pre_profile = self._resolve_triple_extraction_profile()
+        if not is_dry and self.prism.engine is None:
+            self._log_checkpoint("Phase 3: Triples", f"Loading model '{self.model_name}' onto device...")
+            self.prism.init_engine(
+                batch_size=self.batch_size,
+                max_new_tokens=pre_profile["max_new_tokens"],
+                temperature=self.temperature,
+            )
+            self._apply_context_window_cap()
+
+        triple_profile = self._resolve_triple_extraction_profile()
+        effective_max_tokens = int(triple_profile["max_new_tokens"])
+        effective_triple_words = self._resolve_stage_max_words(
+            triple_profile["chunk_words"],
+            effective_max_tokens,
+            system_prompt=full_sys_prompt,
+            template_text=TRIPLE_EXTRACTION_USER_PROMPT,
+        )
+        effective_overlap_words = min(
+            int(triple_profile["overlap_words"]),
+            max(0, effective_triple_words // 3),
+        )
+        self._log_checkpoint(
+            "Phase 3: Triples",
+            f"Adaptive profile [{triple_profile['tier']} tier]: target={effective_triple_words} words, "
+            f"overlap={effective_overlap_words} words, max_new_tokens={effective_max_tokens}",
+        )
+
+        chunk_rows: List[Dict[str, Any]] = []
+        chunk_meta_by_uid: Dict[str, Dict[str, Any]] = {}
+        doc_expected_chunks: Dict[str, int] = {}
+        doc_text_by_id: Dict[str, str] = {}
+
+        for doc_idx, doc in enumerate(documents, start=1):
             doc_id = doc["id"]
             self.context.processed_documents.add(doc_id)
             safe_name = self.sanitize_filename(doc_id)
             triple_file_path = self.triples_dir / f"{safe_name}_triplets.json"
+
             if self.resume_mode == "skip" and triple_file_path.exists():
-                skipped_count += 1
+                print(f"-> [{doc_idx}/{total_docs}] Skipping triple extraction for: {doc_id} (already exists on disk)")
                 continue
-            pending_docs.append(doc)
 
-        if skipped_count > 0:
-            self._log_checkpoint(
-                "Phase 3: Resume",
-                f"Skipped {skipped_count}/{total_docs} already-extracted document(s) on disk.",
+            doc_text_by_id[doc_id] = doc["text"]
+            triple_chunks = self.chunk_text(
+                doc["text"],
+                effective_triple_words,
+                overlap_words=effective_overlap_words,
+                preserve_structure=True,
             )
+            doc_expected_chunks[doc_id] = len(triple_chunks)
 
-        if not pending_docs:
+            for chunk_idx, (chunk_str, start_w, end_w) in enumerate(triple_chunks):
+                context_anchor = (
+                    self._build_sticky_context_anchor(doc["text"], chunk_str, start_w)
+                    if chunk_idx > 0
+                    else ""
+                )
+                user_prompt = self._format_triple_chunk_prompt(chunk_str, context_anchor)
+                self._save_payload_text(
+                    "stage_01_triple_extraction.txt",
+                    f"=== SYSTEM PROMPT ===\n{full_sys_prompt}\n\n=== USER PROMPT ===\n{user_prompt}",
+                )
+                chunk_uid = f"{doc_id}__tchunk_{chunk_idx}"
+                row_meta = {
+                    "chunk_uid": chunk_uid,
+                    "doc_id": doc_id,
+                    "chunk_idx": chunk_idx,
+                    "start_word": start_w,
+                    "end_word": end_w,
+                    "raw_chunk_text": chunk_str,
+                    "text": user_prompt,
+                }
+                chunk_rows.append(row_meta)
+                chunk_meta_by_uid[chunk_uid] = row_meta
+
+        if not chunk_rows:
             return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
-        # Resolve active PrismPipeline engine (supporting optional dedicated fast TRIPLE_MODEL_NAME)
-        use_separate_triple_engine = (
-            bool(self.triple_model_name)
-            and self.triple_model_name != self.model_name
-            and not self._injected_prism
-        )
-        active_prism = self.prism
-        dedicated_triple_prism: Optional[PrismPipeline] = None
+        total_pending_docs = len(doc_expected_chunks)
+        save_lock = threading.Lock()
+        triples_by_doc: Dict[str, List[Dict[str, Any]]] = {doc_id: [] for doc_id in doc_expected_chunks}
+        completed_chunks_by_doc: Dict[str, int] = {doc_id: 0 for doc_id in doc_expected_chunks}
+        processed_triple_chunk_uids: Set[str] = set()
+        docs_pending_retry: Set[str] = set()
+        failed_chunks_for_retry: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        saved_doc_ids: Set[str] = set()
 
-        try:
-            if use_separate_triple_engine:
-                if not is_dry and getattr(self.prism, "engine", None) is not None:
-                    self._log_checkpoint(
-                        "Phase 3: Model Handoff",
-                        f"Unloading Phase 1/2 model '{self.model_name}' before loading dedicated triple model '{active_model_label}'...",
-                    )
-                    if hasattr(self.prism, "unload") and callable(self.prism.unload):
-                        self.prism.unload(clear_cache=True)
-                    else:
-                        self.prism.engine = None
-                        self.prism.model = None
-                        self.prism.tokenizer = None
-                        clear_device_memory()
-                dedicated_triple_prism = self._build_prism_instance(active_model_label)
-                active_prism = dedicated_triple_prism
+        def _log_triple_failure(phase_label: str, row_meta: Dict[str, Any], chunk_res: Dict[str, Any]) -> None:
+            err_rec = {
+                "phase": phase_label,
+                "source_document": row_meta["doc_id"],
+                "start_word": row_meta["start_word"],
+                "end_word": row_meta["end_word"],
+                "error_message": chunk_res.get("parse_error", "Validation error"),
+                "malformed_output": chunk_res.get("raw_output", ""),
+                "chunk_text": row_meta.get("raw_chunk_text") or row_meta["text"],
+            }
+            with open(self.log_dir / "stage_01_triple_extraction_errors.json", "a", encoding="utf-8") as ef:
+                ef.write(json.dumps(err_rec) + "\n")
 
-            pre_profile = self._resolve_triple_extraction_profile(
-                model_name_override=active_model_label,
-                prism_override=active_prism,
-            )
-            if not is_dry and getattr(active_prism, "engine", None) is None:
-                self._log_checkpoint("Phase 3: Triples", f"Loading model '{active_model_label}' onto device...")
-                active_prism.init_engine(
-                    batch_size=self.batch_size,
-                    max_new_tokens=pre_profile["max_new_tokens"],
-                    temperature=self.temperature,
-                )
-                self._apply_context_window_cap(active_prism)
-
-            triple_profile = self._resolve_triple_extraction_profile(
-                model_name_override=active_model_label,
-                prism_override=active_prism,
-            )
-            effective_max_tokens = int(triple_profile["max_new_tokens"])
-            effective_triple_words = self._resolve_stage_max_words(
-                triple_profile["chunk_words"],
-                effective_max_tokens,
-                system_prompt=full_sys_prompt,
-                template_text=COMPACT_TRIPLE_EXTRACTION_USER_PROMPT,
-                prism_override=active_prism,
-                model_name_override=active_model_label,
-            )
-            effective_overlap_words = min(
-                int(triple_profile["overlap_words"]),
-                max(0, effective_triple_words // 3),
-            )
+        def _flush_doc_triples(doc_id: str) -> None:
+            if doc_id in saved_doc_ids:
+                return
+            saved_doc_ids.add(doc_id)
+            raw_doc_triples = triples_by_doc.get(doc_id, [])
+            doc_triples = self._deduplicate_doc_triples(raw_doc_triples)
+            triples_by_doc[doc_id] = doc_triples
+            safe_name = self.sanitize_filename(doc_id)
+            out_file = self.triples_dir / f"{safe_name}_triplets.json"
+            with open(out_file, "w", encoding="utf-8") as f:
+                json.dump(doc_triples, f, indent=2)
             self._log_checkpoint(
                 "Phase 3: Triples",
-                f"Compact sentence-indexed profile [{triple_profile['tier']} tier]: "
-                f"target={effective_triple_words} words, overlap={effective_overlap_words} words, "
-                f"max_new_tokens={effective_max_tokens}, wave_docs={self.triple_wave_docs}, "
-                f"prefilter={self.prefilter_low_info_sentences}",
+                f"Saved '{out_file.name}' ({len(doc_triples)} deduplicated triples) — "
+                f"Document {len(saved_doc_ids)}/{total_pending_docs} complete",
             )
 
-            total_pending_docs = len(pending_docs)
-            global_saved_docs = 0
-            wave_size = max(1, self.triple_wave_docs)
-            total_waves = (total_pending_docs + wave_size - 1) // wave_size
+        def _handle_chunk_outcome(row_meta: Dict[str, Any], chunk_res: Dict[str, Any]) -> None:
+            doc_id = row_meta["doc_id"]
+            items = chunk_res.get("parsed_items") or chunk_res.get("extracted_items") or []
+            new_triples = _extract_triple_dicts(items, doc_id)
+            salvaged_used = False
 
-            def _log_triple_failure(phase_label: str, row_meta: Dict[str, Any], chunk_res: Dict[str, Any]) -> None:
-                err_rec = {
-                    "phase": phase_label,
-                    "source_document": row_meta["doc_id"],
-                    "start_word": row_meta["start_word"],
-                    "end_word": row_meta["end_word"],
-                    "error_message": chunk_res.get("parse_error", "Validation error"),
-                    "malformed_output": chunk_res.get("raw_output", ""),
-                    "chunk_text": row_meta.get("raw_chunk_text") or row_meta["text"],
-                }
-                with open(self.log_dir / "stage_01_triple_extraction_errors.json", "a", encoding="utf-8") as ef:
-                    ef.write(json.dumps(err_rec) + "\n")
+            if not new_triples:
+                raw_out = str(chunk_res.get("raw_output") or "")
+                salvaged_objs = salvage_partial_triples(raw_out)
+                if salvaged_objs:
+                    new_triples = _extract_triple_dicts(salvaged_objs, doc_id)
+                    salvaged_used = bool(new_triples)
 
-            for wave_idx, w_start in enumerate(range(0, total_pending_docs, wave_size), start=1):
-                wave_docs = pending_docs[w_start : w_start + wave_size]
-                chunk_rows: List[Dict[str, Any]] = []
-                chunk_meta_by_uid: Dict[str, Dict[str, Any]] = {}
-                doc_expected_chunks: Dict[str, int] = {}
-
-                for doc in wave_docs:
-                    doc_id = doc["id"]
-                    prepared = self._prepare_indexed_triple_chunks(
-                        doc_text=doc["text"],
-                        max_words=effective_triple_words,
-                        overlap_words=effective_overlap_words,
-                        prefilter_phatic=self.prefilter_low_info_sentences,
-                    )
-                    if not prepared:
-                        safe_name = self.sanitize_filename(doc_id)
-                        out_empty = self.triples_dir / f"{safe_name}_triplets.json"
-                        if not is_dry:
-                            out_empty.write_text("[]", encoding="utf-8")
-                            global_saved_docs += 1
-                        continue
-
-                    doc_expected_chunks[doc_id] = len(prepared)
-                    for ch_info in prepared:
-                        user_prompt = ch_info["user_prompt"]
-                        self._save_payload_text(
-                            "stage_01_triple_extraction.txt",
-                            f"=== SYSTEM PROMPT ===\n{full_sys_prompt}\n\n=== USER PROMPT ===\n{user_prompt}",
-                        )
-                        chunk_uid = f"{doc_id}__tchunk_{ch_info['chunk_idx']}"
-                        row_meta = {
-                            "chunk_uid": chunk_uid,
-                            "doc_id": doc_id,
-                            "chunk_idx": ch_info["chunk_idx"],
-                            "start_word": ch_info["start_word"],
-                            "end_word": ch_info["end_word"],
-                            "spans": ch_info["spans"],
-                            "sent_map": ch_info["sent_map"],
-                            "context_anchor": ch_info["context_anchor"],
-                            "raw_chunk_text": ch_info["raw_chunk_text"],
-                            "text": user_prompt,
-                        }
-                        chunk_rows.append(row_meta)
-                        chunk_meta_by_uid[chunk_uid] = row_meta
-
-                if not chunk_rows:
-                    continue
-
-                if total_waves > 1:
-                    self._log_checkpoint(
-                        "Phase 3: Wave Start",
-                        f"Wave {wave_idx}/{total_waves}: prepared {len(chunk_rows)} indexed chunk(s) across {len(doc_expected_chunks)} document(s).",
-                    )
-
-                save_lock = threading.Lock()
-                triples_by_doc: Dict[str, List[Dict[str, Any]]] = {d_id: [] for d_id in doc_expected_chunks}
-                completed_chunks_by_doc: Dict[str, int] = {d_id: 0 for d_id in doc_expected_chunks}
-                processed_triple_chunk_uids: Set[str] = set()
-                docs_pending_retry: Set[str] = set()
-                failed_chunks_for_retry: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-                wave_saved_doc_ids: Set[str] = set()
-
-                def _flush_doc_triples(doc_id: str) -> None:
-                    nonlocal global_saved_docs
-                    if doc_id in wave_saved_doc_ids:
-                        return
-                    wave_saved_doc_ids.add(doc_id)
-                    global_saved_docs += 1
-                    raw_doc_triples = triples_by_doc.pop(doc_id, [])
-                    doc_triples = self._deduplicate_doc_triples(raw_doc_triples)
-                    safe_name = self.sanitize_filename(doc_id)
-                    out_file = self.triples_dir / f"{safe_name}_triplets.json"
-                    with open(out_file, "w", encoding="utf-8") as f:
-                        json.dump(doc_triples, f, indent=2)
+            if new_triples:
+                triples_by_doc[doc_id].extend(new_triples)
+                if salvaged_used:
                     self._log_checkpoint(
                         "Phase 3: Triples",
-                        f"Saved '{out_file.name}' ({len(doc_triples)} deduplicated triples) — "
-                        f"Document {global_saved_docs}/{total_pending_docs} complete",
+                        f"Doc '{doc_id}' — salvaged {len(new_triples)} valid triple(s) from partial/truncated JSON",
                     )
-
-                def _handle_chunk_outcome(row_meta: Dict[str, Any], chunk_res: Dict[str, Any]) -> None:
-                    doc_id = row_meta["doc_id"]
-                    sent_map = row_meta["sent_map"]
-                    items = chunk_res.get("parsed_items") or chunk_res.get("extracted_items") or []
-                    new_triples = _extract_triple_dicts(items, doc_id, sent_map)
-                    salvaged_used = False
-
-                    if not new_triples:
-                        raw_out = str(chunk_res.get("raw_output") or "")
-                        salvaged_entries = salvage_partial_compact_triples(raw_out)
-                        if salvaged_entries:
-                            new_triples = _extract_triple_dicts(salvaged_entries, doc_id, sent_map)
-                            salvaged_used = bool(new_triples)
-
-                    if new_triples:
-                        triples_by_doc.setdefault(doc_id, []).extend(new_triples)
-                        if salvaged_used:
-                            self._log_checkpoint(
-                                "Phase 3: Triples",
-                                f"Doc '{doc_id}' — salvaged {len(new_triples)} valid triple(s) from partial/truncated JSON",
-                            )
-                    elif not chunk_res.get("parse_success", True):
-                        raw_chunk_words = len(str(row_meta.get("raw_chunk_text") or "").split())
-                        if raw_chunk_words > 100 and len(row_meta.get("spans", [])) > 1:
-                            docs_pending_retry.add(doc_id)
-                            failed_chunks_for_retry.append((row_meta, chunk_res))
-                            self._log_checkpoint(
-                                "Phase 3: Triples",
-                                f"Doc '{doc_id}' — queued malformed {raw_chunk_words}-word chunk for automatic half-chunk split retry",
-                            )
-                        else:
-                            _log_triple_failure("initial_triple_extraction_failed", row_meta, chunk_res)
-
-                    completed_chunks_by_doc[doc_id] += 1
+            elif not chunk_res.get("parse_success", True):
+                raw_chunk_words = len(str(row_meta.get("raw_chunk_text") or "").split())
+                if raw_chunk_words > 120:
+                    docs_pending_retry.add(doc_id)
+                    failed_chunks_for_retry.append((row_meta, chunk_res))
                     self._log_checkpoint(
                         "Phase 3: Triples",
-                        f"Doc '{doc_id}' — chunk {completed_chunks_by_doc[doc_id]}/{doc_expected_chunks[doc_id]} "
-                        f"processed (+{len(new_triples)} triples)",
+                        f"Doc '{doc_id}' — queued malformed {raw_chunk_words}-word chunk for automatic half-chunk split retry",
                     )
-                    if (
-                        completed_chunks_by_doc[doc_id] >= doc_expected_chunks[doc_id]
-                        and doc_id not in docs_pending_retry
-                    ):
-                        _flush_doc_triples(doc_id)
+                else:
+                    _log_triple_failure("initial_triple_extraction_failed", row_meta, chunk_res)
 
-                def _on_triple_batch_start(batch_idx: int, total_batches: int, batch_items: List[Dict[str, Any]]) -> None:
-                    batch_docs = list(dict.fromkeys(
-                        chunk_meta_by_uid[str(it.get("record_id") or "")]["doc_id"]
-                        for it in batch_items
-                        if str(it.get("record_id") or "") in chunk_meta_by_uid
-                    ))
-                    wave_tag = f"[Wave {wave_idx}/{total_waves}] " if total_waves > 1 else ""
-                    self._log_checkpoint(
-                        "Phase 3: Triples",
-                        f"{wave_tag}Running concurrent batch {batch_idx}/{total_batches}: {len(batch_items)} chunk(s) "
-                        f"across {len(batch_docs)} doc(s) {batch_docs[:4]}{'...' if len(batch_docs) > 4 else ''}",
-                    )
+            completed_chunks_by_doc[doc_id] += 1
+            self._log_checkpoint(
+                "Phase 3: Triples",
+                f"Doc '{doc_id}' — chunk {completed_chunks_by_doc[doc_id]}/{doc_expected_chunks[doc_id]} "
+                f"processed (+{len(new_triples)} triples)",
+            )
+            if (
+                completed_chunks_by_doc[doc_id] >= doc_expected_chunks[doc_id]
+                and doc_id not in docs_pending_retry
+            ):
+                _flush_doc_triples(doc_id)
 
-                def _on_triple_chunk(chunk_res: Dict[str, Any]) -> None:
-                    chunk_uid = str(chunk_res.get("record_id") or chunk_res.get("id") or "")
-                    row_meta = chunk_meta_by_uid.get(chunk_uid)
-                    if not row_meta:
-                        return
-                    with save_lock:
-                        if chunk_uid in processed_triple_chunk_uids:
-                            return
-                        processed_triple_chunk_uids.add(chunk_uid)
-                        _handle_chunk_outcome(row_meta, chunk_res)
+        def _on_triple_batch_start(batch_idx: int, total_batches: int, batch_items: List[Dict[str, Any]]) -> None:
+            batch_docs = list(dict.fromkeys(
+                chunk_meta_by_uid[str(it.get("record_id") or "")]["doc_id"]
+                for it in batch_items
+                if str(it.get("record_id") or "") in chunk_meta_by_uid
+            ))
+            self._log_checkpoint(
+                "Phase 3: Triples",
+                f"Running concurrent batch {batch_idx}/{total_batches}: {len(batch_items)} chunk(s) "
+                f"across {len(batch_docs)} doc(s) {batch_docs[:4]}{'...' if len(batch_docs) > 4 else ''}",
+            )
 
-                results = active_prism.run(
+        def _on_triple_chunk(chunk_res: Dict[str, Any]) -> None:
+            chunk_uid = str(chunk_res.get("record_id") or chunk_res.get("id") or "")
+            row_meta = chunk_meta_by_uid.get(chunk_uid)
+            if not row_meta:
+                return
+            with save_lock:
+                if chunk_uid in processed_triple_chunk_uids:
+                    return
+                processed_triple_chunk_uids.add(chunk_uid)
+                _handle_chunk_outcome(row_meta, chunk_res)
+
+        results = self.prism.run(
+            task="extract",
+            input_data=chunk_rows,
+            text_column="text",
+            id_column="chunk_uid",
+            schema_cls=TripleExtractionResult,
+            prompt_template=triple_template,
+            system_prompt=full_sys_prompt,
+            chunk=False,
+            as_array=False,
+            batch_size=self.batch_size,
+            max_new_tokens=effective_max_tokens,
+            temperature=self.temperature,
+            constrain_json=self.constrain_json,
+            dry_run=is_dry,
+            on_batch_start=_on_triple_batch_start,
+            on_chunk_processed=_on_triple_chunk,
+        )
+
+        if is_dry:
+            return self.context.raw_triples
+
+        for res in results:
+            chunk_uid = str(res.get("record_id") or res.get("id") or "")
+            if not chunk_uid or chunk_uid in processed_triple_chunk_uids:
+                continue
+            row_meta = chunk_meta_by_uid.get(chunk_uid)
+            if not row_meta:
+                continue
+            with save_lock:
+                if chunk_uid not in processed_triple_chunk_uids and row_meta["doc_id"] not in saved_doc_ids:
+                    processed_triple_chunk_uids.add(chunk_uid)
+                    _handle_chunk_outcome(row_meta, res)
+
+        # Automatic half-chunk split-retry safety net for smaller models on dense/malformed chunks
+        if failed_chunks_for_retry:
+            retry_rows: List[Dict[str, Any]] = []
+            retry_meta_by_uid: Dict[str, Dict[str, Any]] = {}
+            parent_recovered_counts: Dict[str, int] = {}
+
+            for parent_meta, _ in failed_chunks_for_retry:
+                parent_uid = parent_meta["chunk_uid"]
+                parent_recovered_counts[parent_uid] = 0
+                doc_id = parent_meta["doc_id"]
+                raw_txt = str(parent_meta.get("raw_chunk_text") or "")
+                raw_w = len(raw_txt.split())
+                sub_target = max(75, (raw_w + 1) // 2)
+                sub_overlap = min(15, max(0, sub_target // 6))
+                sub_chunks = self.chunk_text(
+                    raw_txt,
+                    sub_target,
+                    overlap_words=sub_overlap,
+                    preserve_structure=True,
+                )
+                if len(sub_chunks) <= 1:
+                    words_list = raw_txt.split()
+                    mid_pt = max(1, len(words_list) // 2)
+                    sub_chunks = [
+                        (" ".join(words_list[:mid_pt]), 0, mid_pt),
+                        (" ".join(words_list[mid_pt:]), mid_pt, len(words_list)),
+                    ]
+
+                full_doc_txt = doc_text_by_id.get(doc_id, raw_txt)
+                base_start = int(parent_meta["start_word"])
+                for sub_idx, (sub_str, sub_s, sub_e) in enumerate(sub_chunks):
+                    abs_start = base_start + sub_s
+                    abs_end = base_start + sub_e
+                    anchor = self._build_sticky_context_anchor(full_doc_txt, sub_str, max(1, abs_start))
+                    sub_prompt = self._format_triple_chunk_prompt(sub_str, anchor)
+                    sub_uid = f"{parent_uid}__retry_{sub_idx}"
+                    sub_meta = {
+                        "chunk_uid": sub_uid,
+                        "parent_uid": parent_uid,
+                        "doc_id": doc_id,
+                        "start_word": abs_start,
+                        "end_word": abs_end,
+                        "raw_chunk_text": sub_str,
+                        "text": sub_prompt,
+                    }
+                    retry_rows.append(sub_meta)
+                    retry_meta_by_uid[sub_uid] = sub_meta
+
+            if retry_rows:
+                self._log_checkpoint(
+                    "Phase 3: Retry",
+                    f"Retrying {len(failed_chunks_for_retry)} failed chunk(s) as {len(retry_rows)} smaller sub-chunk(s)...",
+                )
+                retry_results = self.prism.run(
                     task="extract",
-                    input_data=chunk_rows,
+                    input_data=retry_rows,
                     text_column="text",
                     id_column="chunk_uid",
-                    schema_cls=CompactTripleExtractionResult,
+                    schema_cls=TripleExtractionResult,
                     prompt_template=triple_template,
                     system_prompt=full_sys_prompt,
                     chunk=False,
                     as_array=False,
-                    dedup=False,
                     batch_size=self.batch_size,
                     max_new_tokens=effective_max_tokens,
                     temperature=self.temperature,
                     constrain_json=self.constrain_json,
-                    dry_run=is_dry,
-                    on_batch_start=_on_triple_batch_start,
-                    on_chunk_processed=_on_triple_chunk,
+                    dry_run=False,
                 )
-
-                if is_dry:
-                    continue
-
-                for res in results:
-                    chunk_uid = str(res.get("record_id") or res.get("id") or "")
-                    if not chunk_uid or chunk_uid in processed_triple_chunk_uids:
+                for r_res in retry_results:
+                    r_uid = str(r_res.get("record_id") or r_res.get("id") or "")
+                    r_meta = retry_meta_by_uid.get(r_uid)
+                    if not r_meta:
                         continue
-                    row_meta = chunk_meta_by_uid.get(chunk_uid)
-                    if not row_meta:
-                        continue
-                    with save_lock:
-                        if chunk_uid not in processed_triple_chunk_uids and row_meta["doc_id"] not in wave_saved_doc_ids:
-                            processed_triple_chunk_uids.add(chunk_uid)
-                            _handle_chunk_outcome(row_meta, res)
+                    doc_id = r_meta["doc_id"]
+                    r_items = r_res.get("parsed_items") or r_res.get("extracted_items") or []
+                    rec_triples = _extract_triple_dicts(r_items, doc_id)
+                    if not rec_triples:
+                        salvaged_retry = salvage_partial_triples(str(r_res.get("raw_output") or ""))
+                        if salvaged_retry:
+                            rec_triples = _extract_triple_dicts(salvaged_retry, doc_id)
+                    if rec_triples:
+                        triples_by_doc[doc_id].extend(rec_triples)
+                        parent_recovered_counts[r_meta["parent_uid"]] += len(rec_triples)
 
-                # Automatic half-chunk split-retry safety net using numbered sub-chunk sentences
-                if failed_chunks_for_retry:
-                    retry_rows: List[Dict[str, Any]] = []
-                    retry_meta_by_uid: Dict[str, Dict[str, Any]] = {}
-                    parent_recovered_counts: Dict[str, int] = {}
-
-                    for parent_meta, _ in failed_chunks_for_retry:
-                        parent_uid = parent_meta["chunk_uid"]
-                        parent_recovered_counts[parent_uid] = 0
-                        doc_id = parent_meta["doc_id"]
-                        p_spans: List[Dict[str, Any]] = parent_meta.get("spans", [])
-                        mid_idx = max(1, len(p_spans) // 2)
-                        sub_span_slices = [p_spans[:mid_idx], p_spans[mid_idx:]]
-                        anchor = str(parent_meta.get("context_anchor") or "")
-
-                        for sub_idx, sp_slice in enumerate(sub_span_slices):
-                            if not sp_slice:
-                                continue
-                            sub_sent_map = {k_i: sp["text"] for k_i, sp in enumerate(sp_slice, start=1)}
-                            sub_numbered = "\n".join(f"[{k_i}] {sp['text']}" for k_i, sp in enumerate(sp_slice, start=1))
-                            if anchor:
-                                sub_prompt = (
-                                    "Extract all atomic `[sent_id, \"subject\", \"predicate\", \"object\", theme_id]` tuples "
-                                    "from `<source_text>` into `{\"t\":[...]}`:\n\n"
-                                    f"<context_anchor>\n{anchor}\n</context_anchor>\n\n"
-                                    f"<source_text>\n{sub_numbered}\n</source_text>"
-                                )
-                            else:
-                                sub_prompt = COMPACT_TRIPLE_EXTRACTION_USER_PROMPT.format(numbered_sentences=sub_numbered)
-                            sub_uid = f"{parent_uid}__retry_{sub_idx}"
-                            sub_meta = {
-                                "chunk_uid": sub_uid,
-                                "parent_uid": parent_uid,
-                                "doc_id": doc_id,
-                                "start_word": sp_slice[0]["start_w"],
-                                "end_word": sp_slice[-1]["end_w"],
-                                "sent_map": sub_sent_map,
-                                "raw_chunk_text": "\n".join(sp["text"] for sp in sp_slice),
-                                "text": sub_prompt,
-                            }
-                            retry_rows.append(sub_meta)
-                            retry_meta_by_uid[sub_uid] = sub_meta
-
-                    if retry_rows:
-                        self._log_checkpoint(
-                            "Phase 3: Retry",
-                            f"Retrying {len(failed_chunks_for_retry)} failed chunk(s) as {len(retry_rows)} smaller sub-chunk(s)...",
-                        )
-                        retry_results = active_prism.run(
-                            task="extract",
-                            input_data=retry_rows,
-                            text_column="text",
-                            id_column="chunk_uid",
-                            schema_cls=CompactTripleExtractionResult,
-                            prompt_template=triple_template,
-                            system_prompt=full_sys_prompt,
-                            chunk=False,
-                            as_array=False,
-                            dedup=False,
-                            batch_size=self.batch_size,
-                            max_new_tokens=effective_max_tokens,
-                            temperature=self.temperature,
-                            constrain_json=self.constrain_json,
-                            dry_run=False,
-                        )
-                        for r_res in retry_results:
-                            r_uid = str(r_res.get("record_id") or r_res.get("id") or "")
-                            r_meta = retry_meta_by_uid.get(r_uid)
-                            if not r_meta:
-                                continue
-                            doc_id = r_meta["doc_id"]
-                            r_sent_map = r_meta["sent_map"]
-                            r_items = r_res.get("parsed_items") or r_res.get("extracted_items") or []
-                            rec_triples = _extract_triple_dicts(r_items, doc_id, r_sent_map)
-                            if not rec_triples:
-                                salvaged_retry = salvage_partial_compact_triples(str(r_res.get("raw_output") or ""))
-                                if salvaged_retry:
-                                    rec_triples = _extract_triple_dicts(salvaged_retry, doc_id, r_sent_map)
-                            if rec_triples:
-                                triples_by_doc.setdefault(doc_id, []).extend(rec_triples)
-                                parent_recovered_counts[r_meta["parent_uid"]] += len(rec_triples)
-
-                    for parent_meta, orig_res in failed_chunks_for_retry:
-                        p_uid = parent_meta["chunk_uid"]
-                        rec_n = parent_recovered_counts.get(p_uid, 0)
-                        if rec_n > 0:
-                            self._log_checkpoint(
-                                "Phase 3: Retry",
-                                f"Doc '{parent_meta['doc_id']}' — recovered {rec_n} triple(s) via half-chunk split retry",
-                            )
-                        else:
-                            _log_triple_failure("split_retry_triple_extraction_failed", parent_meta, orig_res)
-
-                    docs_pending_retry.clear()
-
-                for doc_id in doc_expected_chunks:
-                    if doc_id not in wave_saved_doc_ids:
-                        _flush_doc_triples(doc_id)
-
-                del results, chunk_rows, chunk_meta_by_uid, triples_by_doc
-
-            if is_dry:
-                return self.context.raw_triples
-
-        finally:
-            if dedicated_triple_prism is not None:
-                if hasattr(dedicated_triple_prism, "unload") and callable(dedicated_triple_prism.unload):
-                    dedicated_triple_prism.unload(clear_cache=self.manage_vram)
+            for parent_meta, orig_res in failed_chunks_for_retry:
+                p_uid = parent_meta["chunk_uid"]
+                rec_n = parent_recovered_counts.get(p_uid, 0)
+                if rec_n > 0:
+                    self._log_checkpoint(
+                        "Phase 3: Retry",
+                        f"Doc '{parent_meta['doc_id']}' — recovered {rec_n} triple(s) via half-chunk split retry",
+                    )
                 else:
-                    dedicated_triple_prism.engine = None
-                    dedicated_triple_prism.model = None
-                    dedicated_triple_prism.tokenizer = None
-                    if self.manage_vram:
-                        clear_device_memory()
+                    _log_triple_failure("split_retry_triple_extraction_failed", parent_meta, orig_res)
+
+            docs_pending_retry.clear()
+
+        for doc_id in doc_expected_chunks:
+            if doc_id not in saved_doc_ids:
+                _flush_doc_triples(doc_id)
 
         return self.aggregate_triplets(allowed_safe_names=cohort_safe_names)
 
@@ -2580,29 +1922,19 @@ class SemanticPrismStage1Pipeline:
                     continue
             try:
                 triples_data = json.loads(fpath.read_text(encoding="utf-8"))
+                all_triples.extend(triples_data)
                 for t in triples_data:
-                    if isinstance(t, dict) and t.get("source_quote"):
-                        t["source_quote"] = localize_triple_source_quote(
-                            str(t.get("source_quote", "")),
-                            t.get("subject", ""),
-                            t.get("predicate", ""),
-                            t.get("object", ""),
-                        )
-                    doc = t.get("source_document") if isinstance(t, dict) else None
+                    doc = t.get("source_document")
                     if doc:
                         processed_docs.add(doc)
-                all_triples.extend(triples_data)
             except Exception as e:
                 print(f"Warning: Failed to load triplet file {fpath.name}: {e}")
 
         self.context.raw_triples = all_triples
         self.context.processed_documents = processed_docs
 
-        orig_path = self.out_dir / "original_triplets.json"
-        tmp_orig_path = self.out_dir / "original_triplets.json.tmp"
-        with open(tmp_orig_path, "w", encoding="utf-8") as f:
+        with open(self.out_dir / "original_triplets.json", "w", encoding="utf-8") as f:
             json.dump(all_triples, f, indent=2)
-        os.replace(tmp_orig_path, orig_path)
 
         counts = {doc: 0 for doc in processed_docs}
         for t in all_triples:

@@ -52,12 +52,6 @@ MODEL_NAME: str = "Qwen/Qwen3.6-27B"                    # Main text & extraction
 EMBEDDING_MODEL: str = "BAAI/bge-large-en-v1.5"         # Concept similarity model (~1.3 GB memory)
 CODER_MODEL: str = "Qwen/Qwen2.5-Coder-32B-Instruct"    # Schema code-writing LLM (~65 GB bf16 / ~19 GB 4-bit; auto-falls back if needed)
 
-# Optional Fast Model Override for Stage 1 Phase 3 SVO Triple Extraction:
-#   - Leave as None (default) to use MODEL_NAME above.
-#   - Or set to a fast 7B/8B model (e.g., "Qwen/Qwen2.5-7B-Instruct") for ~4x faster Stage 1 triple extraction
-#     while keeping MODEL_NAME (27B) for Stage 2 hypernym lifting and Stage 5 precision table extraction.
-TRIPLE_MODEL_NAME: Optional[str] = None
-
 # -----------------------------------------------------------------------------
 # Ready-to-Use Hardware Presets (remove the '#' on the 3 model lines to use):
 # -----------------------------------------------------------------------------
@@ -87,12 +81,6 @@ INPUT_PATH: str = "inputs/testdocs.parquet"             # File or folder of docu
 ID_COLUMN: str = "unique_val"                           # Column name containing each document's unique ID
 TEXT_COLUMN: str = "report"                             # Column name containing the document text
 DOCUMENT_LIMIT: Optional[int] = None                    # Max documents to read (None = read all documents)
-
-# Optional Theme-Stratified Document Cap for Stage 1 Phase 3 Triple Extraction on Very Large Corpora:
-#   - Leave as None (default) to extract SVO triples across 100% of discovery documents.
-#   - Or set an integer (e.g., 3000) on 25k-100k+ document corpora when Stages 1-4 are only building
-#     `master_ontology.py`; selects a balanced, theme-stratified document sample across all Master Themes.
-TRIPLE_DISCOVERY_MAX_DOCS: Optional[int] = None
 
 # =============================================================================
 # 4. STAGE 5 EXTRACTION DATASET & SCHEMA SETTINGS (USED TO POPULATE TABLES)

@@ -367,18 +367,7 @@ def generate_pipeline_summary(
     # =========================================================================
     # BUILD HUMAN-READABLE & JSON SUMMARY
     # =========================================================================
-    s1_triple_model = s1_model_meta.get("triple_model")
-    s1_active_main = s1_model_meta.get("active_model", MODEL_NAME)
-    s1_extra_parts: List[str] = []
-    if s1_triple_model and s1_triple_model != s1_active_main:
-        s1_extra_parts.append(f"Phase 3 Triple Model: {s1_triple_model}")
-    if s1_model_meta.get("triple_discovery_sampled_docs"):
-        s1_extra_parts.append(f"Stratified Triple Docs: {s1_model_meta['triple_discovery_sampled_docs']}")
-    s1_model_line = _format_stage_model_line(
-        s1_model_meta,
-        MODEL_NAME,
-        extra_info="; ".join(s1_extra_parts) if s1_extra_parts else None,
-    )
+    s1_model_line = _format_stage_model_line(s1_model_meta, MODEL_NAME)
     s2_embed = s2_model_meta.get("embedding_model") or EMBEDDING_MODEL
     s2_model_line = _format_stage_model_line(
         s2_model_meta, MODEL_NAME, extra_info=f"Embedding Model: {s2_embed}"
@@ -399,13 +388,11 @@ def generate_pipeline_summary(
         },
         "stage_1_extraction": {
             "model_used": s1_model_meta.get("active_model", MODEL_NAME),
-            "triple_model_used": s1_model_meta.get("triple_model") or s1_model_meta.get("active_model", MODEL_NAME),
             "configured_model": s1_model_meta.get("configured_model", MODEL_NAME),
             "quantization": s1_model_meta.get("quantization", "bfloat16 (default)"),
             "fallback_used": bool(s1_model_meta.get("fallback_used", False)),
             "fallback_reason": s1_model_meta.get("fallback_reason"),
             "documents_ingested": docs_ingested_count,
-            "triple_discovery_sampled_docs": s1_model_meta.get("triple_discovery_sampled_docs"),
             "themes_identified": themes_identified_count,
             "master_themes_consolidated_count": len(master_themes_list),
             "master_themes_consolidated": master_themes_list,
