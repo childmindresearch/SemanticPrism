@@ -4,7 +4,7 @@ SemanticPrism Stage 1: Pydantic Schemas
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import json
 import re
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -255,3 +255,246 @@ class TripleExtractionResult(BaseModel):
             except Exception:
                 pass
         return valid_chunk
+
+
+class CompactTripleExtractionResult(BaseModel):
+    """
+    Ultra-compact sentence-indexed SVO tuple envelope:
+      `{"t": [[sent_id, "subject", "predicate", "object", theme_id], ...]}`
+    Defines two fields (`t` and optional `triples`) so PrismRunner's `UniversalOutputParser`
+    sets `can_wrap_scalar = False` (enabling proper truncated-JSON salvage while validating
+    empty `{"t": []}` chunks with `parse_success = True`).
+    """
+
+    t: List[Any] = Field(
+        default_factory=list,
+        description="List of compact [sent_id, subject, predicate, object, theme_id] 5-tuples.",
+    )
+    triples: Optional[List[Any]] = Field(
+        default=None,
+        description="Optional alias for legacy dict/tuple lists.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_compact_envelope(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            return {"t": salvage_partial_compact_triples(data)}
+        if isinstance(data, list):
+            return {"t": data}
+        if isinstance(data, dict):
+            if "t" in data and isinstance(data["t"], list):
+                return data
+            for alt_key in ("triples", "tuples", "triplets", "relationships", "items", "results", "extractions"):
+                if alt_key in data and isinstance(data[alt_key], list):
+                    return {"t": data[alt_key]}
+            if any(k in data for k in ("subject", "subj", "head", "s")):
+                return {"t": [data]}
+        return data
+
+
+_STOPWORDS_FOR_QUOTE_MATCH: Set[str] = {
+    "the", "and", "for", "with", "that", "this", "from", "was", "were", "are", "has", "have", "had", "not", "into",
+}
+
+
+def _parse_int_id(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    s = str(val).strip().strip("[]()#")
+    if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
+        return int(s)
+    return None
+
+
+def _match_best_sentence(
+    subj: Any,
+    pred: Any,
+    obj: Any,
+    sent_map: Dict[int, str],
+) -> str:
+    """Deterministically selects the sentence in `sent_map` with highest lexical overlap when `sent_id` is missing/out-of-range."""
+    if not sent_map:
+        return ""
+    if len(sent_map) == 1:
+        return next(iter(sent_map.values()))
+
+    query_text = f"{subj} {pred} {obj}".lower()
+    q_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]{2,}", query_text)
+        if tok not in _STOPWORDS_FOR_QUOTE_MATCH
+    }
+    subj_low = str(subj or "").strip().lower()
+    obj_low = str(obj or "").strip().lower()
+
+    best_quote = next(iter(sent_map.values()))
+    best_score = -1.0
+    for s_text in sent_map.values():
+        s_low = s_text.lower()
+        score = 0.0
+        if subj_low and len(subj_low) >= 3 and subj_low in s_low:
+            score += 3.0
+        if obj_low and len(obj_low) >= 2 and obj_low in s_low:
+            score += 3.0
+        if q_tokens:
+            s_tokens = set(re.findall(r"[a-z0-9]{2,}", s_low))
+            score += float(len(q_tokens & s_tokens))
+        if score > best_score:
+            best_score = score
+            best_quote = s_text
+    return best_quote
+
+
+def _resolve_theme_label(
+    raw_tid: Any,
+    theme_id_map: Dict[int, str],
+    allowed_theme_ci: Dict[str, str],
+) -> str:
+    parsed_id = _parse_int_id(raw_tid)
+    if parsed_id is not None:
+        return theme_id_map.get(parsed_id, "Other")
+    raw_s = str(raw_tid or "").strip()
+    if not raw_s:
+        return "Other"
+    return allowed_theme_ci.get(raw_s.lower(), "Other")
+
+
+def salvage_partial_compact_triples(raw_text: str) -> List[Any]:
+    """
+    Recovers complete `[sent_id, "subject", "predicate", "object", theme_id]` JSON arrays
+    (as well as legacy `{...}` RawTriple JSON objects) from truncated or malformed outputs.
+    """
+    if not raw_text or not isinstance(raw_text, str):
+        return []
+
+    recovered: List[Any] = []
+    bracket_stack: List[int] = []
+    in_string = False
+    escape = False
+
+    for idx, ch in enumerate(raw_text):
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "[":
+            bracket_stack.append(idx)
+        elif ch == "]" and bracket_stack:
+            start_idx = bracket_stack.pop()
+            snippet = raw_text[start_idx : idx + 1]
+            cleaned = re.sub(r",\s*]", "]", snippet)
+            try:
+                arr = json.loads(cleaned)
+            except Exception:
+                continue
+            if (
+                isinstance(arr, list)
+                and 3 <= len(arr) <= 6
+                and not any(isinstance(el, (list, dict)) for el in arr)
+            ):
+                recovered.append(arr)
+
+    if recovered:
+        return recovered
+
+    return salvage_partial_triples(raw_text)
+
+
+def resolve_compact_triples(
+    raw_entries: List[Any],
+    sent_map: Dict[int, str],
+    theme_id_map: Dict[int, str],
+    allowed_theme_ci: Dict[str, str],
+) -> List[RawTriple]:
+    """
+    Deterministically converts compact `[sent_id, subj, pred, obj, theme_id]` tuples
+    (or compact/legacy dicts) into full `RawTriple` models with exact verbatim `source_quote`
+    and canonical `theme_association`.
+    """
+    resolved: List[RawTriple] = []
+    for entry in raw_entries:
+        if isinstance(entry, RawTriple):
+            t_copy = entry.model_copy()
+            if not t_copy.source_quote and sent_map:
+                t_copy.source_quote = _match_best_sentence(t_copy.subject, t_copy.predicate, t_copy.object, sent_map)
+            t_copy.theme_association = _resolve_theme_label(t_copy.theme_association, theme_id_map, allowed_theme_ci)
+            resolved.append(t_copy)
+            continue
+
+        if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+            first_id = _parse_int_id(entry[0])
+            if first_id is not None:
+                if len(entry) < 4:
+                    continue
+                sid: Optional[int] = first_id
+                subj, pred, obj = entry[1], entry[2], entry[3]
+                raw_tid = entry[4] if len(entry) >= 5 else 0
+            else:
+                sid = None
+                subj, pred, obj = entry[0], entry[1], entry[2]
+                raw_tid = entry[3] if len(entry) >= 4 else 0
+
+            quote = (
+                sent_map[sid]
+                if (sid is not None and sid in sent_map)
+                else _match_best_sentence(subj, pred, obj, sent_map)
+            )
+            theme_lbl = _resolve_theme_label(raw_tid, theme_id_map, allowed_theme_ci)
+            try:
+                resolved.append(
+                    RawTriple(
+                        subject=str(subj or ""),
+                        predicate=str(pred or ""),
+                        object=str(obj or ""),
+                        source_quote=quote,
+                        theme_association=theme_lbl,
+                    )
+                )
+            except Exception:
+                continue
+            continue
+
+        if isinstance(entry, dict):
+            subj = entry.get("subject") or entry.get("s") or entry.get("subj") or entry.get("head")
+            pred = entry.get("predicate") or entry.get("p") or entry.get("pred") or entry.get("relation")
+            obj = entry.get("object") or entry.get("o") or entry.get("obj") or entry.get("tail")
+            sid = _parse_int_id(entry.get("sent_id") if "sent_id" in entry else entry.get("sid"))
+            raw_quote = str(entry.get("source_quote") or entry.get("quote") or "").strip()
+            if sid is not None and sid in sent_map:
+                quote = sent_map[sid]
+            elif raw_quote:
+                quote = raw_quote
+            else:
+                quote = _match_best_sentence(subj, pred, obj, sent_map)
+
+            raw_theme = (
+                entry.get("theme_id")
+                if "theme_id" in entry
+                else (entry.get("tid") if "tid" in entry else entry.get("theme_association", entry.get("theme", 0)))
+            )
+            theme_lbl = _resolve_theme_label(raw_theme, theme_id_map, allowed_theme_ci)
+            try:
+                resolved.append(
+                    RawTriple(
+                        subject=str(subj or ""),
+                        predicate=str(pred or ""),
+                        object=str(obj or ""),
+                        source_quote=quote,
+                        theme_association=theme_lbl,
+                    )
+                )
+            except Exception:
+                continue
+
+    return resolved

@@ -34,6 +34,7 @@ _SIBLING_PRISMRUNNER = REPO_ROOT.parent / "PrismRunner"
 if _SIBLING_PRISMRUNNER.exists() and str(_SIBLING_PRISMRUNNER) not in sys.path:
     sys.path.insert(0, str(_SIBLING_PRISMRUNNER))
 
+import model_config as _master_cfg
 from model_config import (
     DOCUMENT_LIMIT as MASTER_DOCUMENT_LIMIT,
     EMBEDDING_MODEL as MASTER_EMBEDDING_MODEL,
@@ -42,6 +43,8 @@ from model_config import (
     MODEL_NAME as MASTER_MODEL_NAME,
     TEXT_COLUMN as MASTER_TEXT_COLUMN,
 )
+MASTER_TRIPLE_MODEL_NAME: Optional[str] = getattr(_master_cfg, "TRIPLE_MODEL_NAME", None)
+MASTER_TRIPLE_DISCOVERY_MAX_DOCS: Optional[int] = getattr(_master_cfg, "TRIPLE_DISCOVERY_MAX_DOCS", None)
 from src.extraction import (
     Theme,
     ThemeDiscoveryResult,
@@ -59,7 +62,8 @@ from src.extraction import (
 # =============================================================================
 
 # --- 1. LLM, Embedding & Hardware Settings (Defaults loaded from model_config.py) ---
-MODEL_NAME: str = MASTER_MODEL_NAME                     # Generative LLM for Theme Discovery, Master Synthesis & Triple Extraction
+MODEL_NAME: str = MASTER_MODEL_NAME                     # Generative LLM for Theme Discovery & Master Synthesis (and Triples if TRIPLE_MODEL_NAME is None)
+TRIPLE_MODEL_NAME: Optional[str] = MASTER_TRIPLE_MODEL_NAME  # Optional dedicated fast LLM override for Phase 3 SVO Triple Extraction (None = MODEL_NAME)
 THEME_EMBEDDING_MODEL: str = MASTER_EMBEDDING_MODEL     # SentenceTransformer model for Phase 2 theme clustering
 DEVICE: str = "auto"                                    # "auto", "cuda", "mps", or "cpu"
 TORCH_DTYPE: str = "auto"                               # "auto", "bfloat16", "float16", or "float32"
@@ -78,6 +82,7 @@ INPUT_PATH: str = MASTER_INPUT_PATH                     # Path to input file (.p
 ID_COLUMN: str = MASTER_ID_COLUMN                       # Column containing unique document IDs (SemanticPrism default: "unique_val")
 TEXT_COLUMN: str = MASTER_TEXT_COLUMN                   # Column containing raw document text (SemanticPrism default: "report")
 DOCUMENT_LIMIT: Optional[int] = MASTER_DOCUMENT_LIMIT   # Optional cap on number of documents to process (None = all)
+TRIPLE_DISCOVERY_MAX_DOCS: Optional[int] = MASTER_TRIPLE_DISCOVERY_MAX_DOCS  # Optional theme-stratified doc cap for Phase 3 triples (None = all)
 OUTPUTS_DIR: str = "outputs"                            # Root outputs directory (writes to outputs/01_extraction, outputs/logs, etc.)
 SAVE_LLM_PAYLOADS: bool = True                          # Save sample LLM prompts to outputs/payload_text
 RESUME_MODE: str = "skip"                               # "skip" (reuse existing per-doc outputs) or "overwrite" (re-run all)
@@ -85,11 +90,13 @@ PRINT_CHECKPOINTS: bool = True                          # Print real-time chunk,
 
 # --- 3. Chunking, Token & Theme Clustering Settings ---
 THEME_CHUNK_MAX_WORDS: int = 1800                       # Max words per chunk during Phase 1 Theme Discovery
-TRIPLE_CHUNK_MAX_WORDS: Union[int, str] = "auto"        # "auto" (240w <=4B, 380w 7B-16B, 600w 20B+) or explicit int
-TRIPLE_CHUNK_OVERLAP_WORDS: Union[int, str] = "auto"    # "auto" (30-50w sentence/line overlap) or explicit int
+TRIPLE_CHUNK_MAX_WORDS: Union[int, str] = "auto"        # "auto" (450w <=4B, 800w 7B-16B, 1200w 20B+) or explicit int
+TRIPLE_CHUNK_OVERLAP_WORDS: Union[int, str] = "auto"    # "auto" (25-40w sentence/line overlap) or explicit int
 THEME_MAX_NEW_TOKENS: int = 512                         # Max generated tokens per theme discovery chunk
 MASTER_SYNTHESIS_MAX_NEW_TOKENS: int = 512              # Max generated tokens for cluster map/reduce synthesis
-TRIPLE_MAX_NEW_TOKENS: Union[int, str] = "auto"         # "auto" (1280 <=4B, 1792 7B-16B, 2560 20B+) or explicit int
+TRIPLE_MAX_NEW_TOKENS: Union[int, str] = "auto"         # "auto" (768 <=4B, 896 7B-16B, 1024 20B+ compact tuples) or explicit int
+PREFILTER_LOW_INFO_SENTENCES: bool = True               # Strip zero-info conversational backchannels/greetings on CPU before Phase 3
+TRIPLE_WAVE_DOCS: int = 500                             # Stream Phase 3 documents in bounded 500-doc waves
 MAP_MAX_THEMES_PER_CLUSTER: int = 150                   # Max themes sent to Map specialist per cluster
 MANIFOLD_EDGE_THRESHOLD: float = 0.35                   # Minimum cosine similarity for kNN theme graph edges
 MICRO_CLUSTER_RATIO: float = 0.01                       # Clusters smaller than 1% of N are absorbed into nearest dominant centroid
@@ -111,6 +118,18 @@ def main() -> None:
         help="Disable resume mode and overwrite existing Stage 1 outputs from scratch",
     )
     parser.add_argument("--model", type=str, default=None, help="Override MODEL_NAME")
+    parser.add_argument("--triple-model", type=str, default=None, help="Override TRIPLE_MODEL_NAME for Phase 3 SVO triples")
+    parser.add_argument(
+        "--triple-max-docs",
+        type=int,
+        default=None,
+        help="Optional theme-stratified document cap for Phase 3 SVO triple extraction",
+    )
+    parser.add_argument(
+        "--no-sentence-prefilter",
+        action="store_true",
+        help="Disable zero-loss conversational backchannel pre-filtering in Phase 3",
+    )
     parser.add_argument("--device", type=str, default=None, help="Override DEVICE (e.g., cuda, mps, cpu)")
     parser.add_argument("--batch-size", type=int, default=None, help="Override BATCH_SIZE")
     args = parser.parse_args()
@@ -118,12 +137,16 @@ def main() -> None:
     dry_run = True if args.dry_run else DRY_RUN
     resume_mode = "overwrite" if args.overwrite else RESUME_MODE
     model_name = args.model if args.model else MODEL_NAME
+    triple_model_name = args.triple_model if args.triple_model else TRIPLE_MODEL_NAME
+    triple_max_docs = args.triple_max_docs if args.triple_max_docs is not None else TRIPLE_DISCOVERY_MAX_DOCS
+    prefilter_sentences = False if args.no_sentence_prefilter else PREFILTER_LOW_INFO_SENTENCES
     device = args.device if args.device else DEVICE
     batch_size = args.batch_size if args.batch_size else BATCH_SIZE
 
     try:
         pipeline = SemanticPrismStage1Pipeline(
             model_name=model_name,
+            triple_model_name=triple_model_name,
             theme_embedding_model=THEME_EMBEDDING_MODEL,
             device=device,
             torch_dtype=TORCH_DTYPE,
@@ -140,6 +163,9 @@ def main() -> None:
             id_column=ID_COLUMN,
             text_column=TEXT_COLUMN,
             document_limit=DOCUMENT_LIMIT,
+            triple_discovery_max_docs=triple_max_docs,
+            prefilter_low_info_sentences=prefilter_sentences,
+            triple_wave_docs=TRIPLE_WAVE_DOCS,
             outputs_dir=OUTPUTS_DIR,
             save_llm_payloads=SAVE_LLM_PAYLOADS,
             resume_mode=resume_mode,

@@ -1575,6 +1575,238 @@ class TestStage1LargeScaleThemeClustering(unittest.TestCase):
             self.assertEqual(mapped_total, n_themes)
 
 
+class TestStage1FastCompactTripleExtraction(unittest.TestCase):
+    def test_compact_tuple_resolution_truncation_salvage_and_phatic_prefilter(self) -> None:
+        """
+        Verifies:
+          1. Compact `[sent_id, subj, pred, obj, theme_id]` tuples map deterministically to
+             exact verbatim `source_quote` and `theme_association`, with token-overlap fallback
+             on out-of-range `sent_id` and full legacy verbose dict compatibility.
+          2. Truncated JSON streams salvage all completed `[...]` tuples.
+          3. Zero-entity-loss phatic filter drops pure conversational backchannels/greetings while
+             preserving short clinical negations ('No seizures.'), named-entity greetings, and
+             coalescing short Q&A replies so `len(quote) >= 35`.
+        """
+        from src.extraction import (
+            CompactTripleExtractionResult,
+            SemanticPrismStage1Pipeline,
+            resolve_compact_triples,
+            salvage_partial_compact_triples,
+        )
+
+        sent_map = {
+            1: "Patient Leo presents with severe sleep-onset insomnia lasting 4 months.",
+            2: "Psychometric WISC-V evaluation yielded a Full Scale IQ of 108.",
+        }
+        theme_id_map = {0: "Other", 1: "Sleep Disorders", 2: "Psychometric Assessment"}
+        allowed_ci = {"sleep disorders": "Sleep Disorders", "psychometric assessment": "Psychometric Assessment", "other": "Other"}
+
+        parsed_env = CompactTripleExtractionResult.model_validate(
+            {
+                "t": [
+                    [1, "patient Leo", "presents with", "severe sleep-onset insomnia", 1],
+                    [99, "WISC-V evaluation", "yielded Full Scale IQ of", "108", 2],
+                    {"subject": "melatonin", "predicate": "improved", "object": "sleep latency", "sent_id": 1, "theme": "Sleep Disorders"},
+                ]
+            }
+        )
+        resolved = resolve_compact_triples(parsed_env.t, sent_map, theme_id_map, allowed_ci)
+        self.assertEqual(len(resolved), 3)
+        self.assertEqual(resolved[0].source_quote, sent_map[1])
+        self.assertEqual(resolved[0].theme_association, "Sleep Disorders")
+        # Out-of-range sid=99 automatically grounds to sentence #2 via lexical overlap
+        self.assertEqual(resolved[1].source_quote, sent_map[2])
+        self.assertEqual(resolved[1].theme_association, "Psychometric Assessment")
+        self.assertEqual(resolved[2].source_quote, sent_map[1])
+
+        # Verify PrismRunner UniversalOutputParser handles empty `{"t": []}` with success=True
+        try:
+            from prismrunner.schema import UniversalOutputParser
+
+            empty_parse = UniversalOutputParser.parse('{"t": []}', model_cls=CompactTripleExtractionResult)
+            self.assertTrue(empty_parse.success)
+            self.assertEqual(len(empty_parse.items), 1)
+        except ImportError:
+            pass
+
+        # Truncated JSON stream recovers all complete tuples before truncation point
+        truncated_stream = '{"t": [[1, "patient Leo", "presents with", "insomnia", 1], [2, "WISC-V", "yielded", "108", 2], [2, "broken'
+        salvaged = salvage_partial_compact_triples(truncated_stream)
+        self.assertEqual(len(salvaged), 2)
+        salvaged_triples = resolve_compact_triples(salvaged, sent_map, theme_id_map, allowed_ci)
+        self.assertEqual(salvaged_triples[1].object, "108")
+
+        # Zero-entity-loss phatic pre-filter invariants
+        self.assertTrue(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("Assistant: Hello! How can I help you today?"))
+        self.assertTrue(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("User: Okay, got it, thanks so much!"))
+        self.assertTrue(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("No worries!"))
+        # Must NEVER strip clinical negations, digits, or lines introducing named entities/acronyms
+        self.assertFalse(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("Patient: No seizures."))
+        self.assertFalse(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("No."))
+        self.assertFalse(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("Denies fever."))
+        self.assertFalse(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("Hi Dr. Patel, my son Leo has anxiety."))
+        self.assertFalse(SemanticPrismStage1Pipeline._is_pure_phatic_filler_line("Yes, ADHD."))
+
+        chat_doc = (
+            "Assistant: Hello! How can I help you today?\n"
+            "Hi Dr. Patel, my 9-year-old son Leo wakes up screaming nightly.\n"
+            "User: Thanks!\n"
+            "## Neurological Review\n"
+            "Clinician: Any history of febrile convulsions?\n"
+            "Patient: No seizures.\n"
+        )
+        chunks = SemanticPrismStage1Pipeline._prepare_indexed_triple_chunks(
+            chat_doc, max_words=600, overlap_words=30, prefilter_phatic=True
+        )
+        self.assertEqual(len(chunks), 1)
+        joined_raw = chunks[0]["raw_chunk_text"]
+        self.assertNotIn("How can I help you today", joined_raw)
+        self.assertIn("9-year-old son Leo", joined_raw)
+        self.assertIn("No seizures.", joined_raw)
+        # Coalesced short Q&A ensures every numbered span >= 35 characters for Stage 4 observations
+        for s_txt in chunks[0]["sent_map"].values():
+            self.assertGreaterEqual(len(s_txt), 35)
+
+    def test_wave_execution_triple_model_handoff_stratified_sampling_and_stage2_contract(self) -> None:
+        """
+        Verifies:
+          1. Wave-based Phase 3 execution (`triple_wave_docs=2`) with dedicated `triple_model_name`
+             (`Qwen/Qwen2.5-7B-Instruct`) unloads Phase 1/2 engine, uses `<2048` `max_new_tokens`,
+             omits `{schema_block}`, and unloads dedicated engine upon completion.
+          2. Theme-stratified discovery sampling (`triple_discovery_max_docs=6` across 20 skewed docs)
+             guarantees minority Master Theme coverage, reuses cached `*_triplets.json`, persists
+             `triple_discovery_selected_docs.json`, and outputs 6-key JSON records valid for Stage 2.
+        """
+        from unittest.mock import MagicMock, patch
+        from src.extraction import CompactTripleExtractionResult, MasterThemeSynthesisResult, SemanticPrismStage1Pipeline
+        from src.refinement.schemas import RawTriple as Stage2RawTriple
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe = SemanticPrismStage1Pipeline(
+                model_name="Qwen/Qwen3.6-27B",
+                triple_model_name="Qwen/Qwen2.5-7B-Instruct",
+                triple_discovery_max_docs=6,
+                triple_wave_docs=2,
+                outputs_dir=str(root),
+                print_checkpoints=False,
+            )
+            pipe.context.master_themes = MasterThemeSynthesisResult(
+                master_domain="Pediatric Psychiatry",
+                master_themes=["Majority Anxiety Theme", "Rare Metabolic Theme"],
+            )
+
+            # Seed theme_mapping_clusters.json + per-doc themes: 17 majority docs + 3 rare minority docs
+            mapping = {
+                "Majority Anxiety Theme": [{"raw_theme": "School Anxiety", "confidence": "high"}],
+                "Rare Metabolic Theme": [{"raw_theme": "Mitochondrial Biomarker", "confidence": "high"}],
+            }
+            (pipe.out_dir / "theme_mapping_clusters.json").write_text(json.dumps(mapping), encoding="utf-8")
+            (pipe.out_dir / "master_themes.json").write_text(
+                pipe.context.master_themes.model_dump_json(indent=2), encoding="utf-8"
+            )
+
+            docs = []
+            for i in range(17):
+                did = f"maj_doc_{i:02d}"
+                (pipe.themes_dir / f"{did}_themes.json").write_text(
+                    json.dumps([{"title": "School Anxiety", "description": "Anxiety"}]), encoding="utf-8"
+                )
+                docs.append({
+                    "id": did,
+                    "text": f"Patient {i} exhibits severe school separation anxiety and morning panic attacks during classroom drop-off.",
+                })
+            for j in range(3):
+                did = f"rare_doc_{j:02d}"
+                (pipe.themes_dir / f"{did}_themes.json").write_text(
+                    json.dumps([{"title": "Mitochondrial Biomarker", "description": "Metabolic"}]), encoding="utf-8"
+                )
+                docs.append({
+                    "id": did,
+                    "text": f"Laboratory panel {j} revealed elevated serum lactate concentration and carnitine deficiency.",
+                })
+
+            # Pre-cache 1 document on disk to verify resume integration
+            pre_cached_triple = [{
+                "subject": "patient 0",
+                "predicate": "exhibits",
+                "object": "separation anxiety",
+                "source_quote": docs[0]["text"],
+                "theme_association": "Majority Anxiety Theme",
+                "source_document": "maj_doc_00",
+            }]
+            (pipe.triples_dir / "maj_doc_00_triplets.json").write_text(json.dumps(pre_cached_triple), encoding="utf-8")
+
+            # Simulate loaded Phase 1/2 main engine to verify clean unload before dedicated triple engine runs
+            pipe.prism.engine = object()
+            pipe.prism.unload = MagicMock()
+
+            fake_triple_prism = MagicMock()
+            fake_triple_prism.engine = object()
+            fake_triple_prism.context_window = 32768
+            fake_triple_prism.tokenizer = None
+            run_calls = []
+
+            def _fake_triple_run(**kwargs):
+                run_calls.append(kwargs)
+                on_chunk = kwargs.get("on_chunk_processed")
+                out = []
+                for row in kwargs["input_data"]:
+                    # Verify no `{schema_block}` placeholder or verbose schema dump leaked into prompt
+                    self.assertNotIn("{schema_block}", kwargs["prompt_template"]["prompt"])
+                    self.assertIn("<source_text>\n[1]", row["text"])
+                    theme_idx = 2 if "rare_doc" in row["doc_id"] else 1
+                    res = {
+                        "record_id": row["chunk_uid"],
+                        "parse_success": True,
+                        "parsed_items": [
+                            CompactTripleExtractionResult(
+                                t=[[1, f"entity_{row['doc_id']}", "demonstrates", "clinical finding", theme_idx]]
+                            )
+                        ],
+                    }
+                    if on_chunk:
+                        on_chunk(res)
+                    out.append(res)
+                return out
+
+            fake_triple_prism.run.side_effect = _fake_triple_run
+
+            with patch.object(pipe, "_build_prism_instance", return_value=fake_triple_prism) as mock_build:
+                all_triples = pipe.extract_triples_across_documents(docs, dry_run=False)
+
+            # Main 27B engine unloaded once, 7B triple engine built, executed in waves of <=2 docs, and unloaded
+            pipe.prism.unload.assert_called_once_with(clear_cache=True)
+            mock_build.assert_called_once_with("Qwen/Qwen2.5-7B-Instruct")
+            fake_triple_prism.unload.assert_called_once()
+
+            # 6 selected docs total - 1 pre-cached = 5 pending docs -> ceil(5 / 2) = 3 waves!
+            self.assertEqual(len(run_calls), 3)
+            for call_kw in run_calls:
+                self.assertLess(call_kw["max_new_tokens"], 2048)
+                self.assertEqual(call_kw["max_new_tokens"], 896)  # 7B mid-tier compact budget
+                self.assertFalse(call_kw["dedup"])
+
+            # Verify stratified selection guaranteed minority Rare Metabolic Theme representation
+            sel_meta = json.loads((pipe.out_dir / "triple_discovery_selected_docs.json").read_text(encoding="utf-8"))
+            self.assertEqual(sel_meta["selected_count"], 6)
+            rare_selected = [d_id for d_id in sel_meta["selected_doc_ids"] if d_id.startswith("rare_doc_")]
+            self.assertGreaterEqual(len(rare_selected), 2)
+
+            # Verify every aggregated triple in original_triplets.json validates directly against Stage 2 RawTriple
+            self.assertEqual(len(all_triples), 6)
+            for tr in all_triples:
+                s2_obj = Stage2RawTriple(**tr)
+                self.assertTrue(len(s2_obj.source_quote) >= 35)
+                self.assertIn(s2_obj.theme_association, {"Majority Anxiety Theme", "Rare Metabolic Theme"})
+
+            # Verify pipeline summary reports dedicated Phase 3 Triple Model & Stratified Triple Docs
+            summary_txt, summary_json = generate_pipeline_summary(outputs_dir=root, total_duration=4.0)
+            self.assertEqual(summary_json["stage_1_extraction"]["triple_model_used"], "Qwen/Qwen2.5-7B-Instruct")
+            self.assertIn("Phase 3 Triple Model: Qwen/Qwen2.5-7B-Instruct", summary_txt)
+            self.assertIn("Stratified Triple Docs: 6", summary_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
 

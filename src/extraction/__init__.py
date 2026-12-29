@@ -9,6 +9,8 @@ from src.extraction.prompts import (
     CLUSTER_MAP_USER_PROMPT,
     CLUSTER_REDUCE_SYSTEM_PROMPT,
     CLUSTER_REDUCE_USER_PROMPT,
+    COMPACT_TRIPLE_EXTRACTION_SYSTEM_PROMPT,
+    COMPACT_TRIPLE_EXTRACTION_USER_PROMPT,
     THEME_DISCOVERY_SYSTEM_PROMPT,
     THEME_DISCOVERY_USER_PROMPT,
     TRIPLE_EXTRACTION_SYSTEM_PROMPT,
@@ -16,11 +18,14 @@ from src.extraction.prompts import (
 )
 from src.extraction.schemas import (
     ClusterCandidateSynthesis,
+    CompactTripleExtractionResult,
     MasterThemeSynthesisResult,
     RawTriple,
     Theme,
     ThemeDiscoveryResult,
     TripleExtractionResult,
+    resolve_compact_triples,
+    salvage_partial_compact_triples,
     salvage_partial_triples,
 )
 
@@ -31,6 +36,9 @@ __all__ = [
     "MasterThemeSynthesisResult",
     "RawTriple",
     "TripleExtractionResult",
+    "CompactTripleExtractionResult",
+    "resolve_compact_triples",
+    "salvage_partial_compact_triples",
     "salvage_partial_triples",
     "THEME_DISCOVERY_SYSTEM_PROMPT",
     "THEME_DISCOVERY_USER_PROMPT",
@@ -40,6 +48,8 @@ __all__ = [
     "CLUSTER_REDUCE_USER_PROMPT",
     "TRIPLE_EXTRACTION_SYSTEM_PROMPT",
     "TRIPLE_EXTRACTION_USER_PROMPT",
+    "COMPACT_TRIPLE_EXTRACTION_SYSTEM_PROMPT",
+    "COMPACT_TRIPLE_EXTRACTION_USER_PROMPT",
     "ThemeClusteringEngine",
     "format_theme_embedding_text",
     "PipelineRunContext",
